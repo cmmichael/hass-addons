@@ -1,6 +1,6 @@
 name: Playwright Browser
 description: Headless Chromium browser with CDP endpoint for browser automation
-version: "0.1.11-con.4"
+version: "0.1.11-con.5"
 slug: playwright-browser
 url: https://github.com/con-ant/hass-addons
 arch:
@@ -17,4 +17,4 @@ schema:
 ports:
   9222/tcp: null
 ports_description:
-  9222/tcp: Chrome DevTools Protocol (CDP) endpoint
+  9222/tcp: Chrome DevTools Protocol (CDP) endpoint — unauthenticated; leave disabled unless only trusted hosts can reach it

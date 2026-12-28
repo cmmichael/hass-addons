@@ -70,7 +70,9 @@ Note: ARM64 (aarch64) support may be added in a future release once tested.
 
 | Port | Description |
 |------|-------------|
-| 9222/tcp | Chrome DevTools Protocol (CDP) endpoint |
+| 9222/tcp | Chrome DevTools Protocol (CDP) endpoint (disabled on host by default) |
+
+**Security note:** CDP is unauthenticated. Leave port `9222/tcp` unpublished on the host (the default) unless access is strictly restricted to trusted hosts — publishing it to an untrusted network grants full browser control. Other Home Assistant add-ons (such as Claude Code) reach this add-on over the internal `hassio` network without a host port mapping.
 
 ## Troubleshooting
 

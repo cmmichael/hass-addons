@@ -2,7 +2,7 @@
 # so a build.yaml with BUILD_FROM=mcr.microsoft.com/playwright:... silently falls
 # back to ghcr.io/home-assistant/base:latest (Alpine) and apt-get breaks. The
 # Microsoft image is multi-arch so Docker resolves amd64/arm64 from the manifest.
-FROM mcr.microsoft.com/playwright:v1.64.1-noble
+FROM mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199
 
 # Labels
 LABEL maintainer="con-ant"
