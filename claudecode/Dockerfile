@@ -229,7 +229,8 @@ ENV npm_config_cache=/data/npm-cache
 # Set working directory
 WORKDIR /homeassistant
 
-# Health check. ttyd binds 7681 only at the END of startup, and a legitimate
+# Health check. ttyd binds 127.0.0.1:7680 and socat fronts ingress port 7681
+# (allowing only Supervisor 172.30.32.2) at the END of startup, and a legitimate
 # boot can spend many minutes before that (bringing back the last Claude Code
 # update: up to 180s offline install, a 30s probe and a 300s rollback; then
 # auto_update_claude: 300s npm install, plus a 300s rollback if the update
@@ -240,7 +241,7 @@ WORKDIR /homeassistant
 # With a short start-period the Supervisor Watchdog kills a slow boot at
 # ~2min and loops forever, npm never finishing before the restart.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=1500s --retries=3 \
-    CMD curl -sf http://localhost:7681/ || exit 1
+    CMD curl -sf http://127.0.0.1:7680/ >/dev/null && pid=$(cat /run/claudecode/ttyd-proxy.pid 2>/dev/null) && [ -n "$pid" ] && kill -0 "$pid" || exit 1
 
 # Startup logic lives in rootfs/usr/local/bin/claudecode-start: it reads the
 # options, wires /root/.claude to the persistent /homeassistant/.claudecode,

@@ -95,6 +95,12 @@ PANE_STATE_DIR=$RUN_DIR/panes
 SESSION_HOOK=/usr/local/bin/claude-session-hook
 UPDATE_WATCHER_PID=""
 RC_SERVER_LOOP_PID=""
+TTYD_PORT=7681
+TTYD_INTERNAL_PORT=7680
+TTYD_INGRESS_IP=172.30.32.2
+TTYD_PID=""
+TTYD_PROXY_PID=""
+TTYD_PROXY_PIDFILE=$RUN_DIR/ttyd-proxy.pid
 # ttyd parses a -t value as JSON when it can; the theme has to be an object,
 # since the client merges it with Object.assign (a string contributes no keys
 # and the built-in dark theme survives, so `terminal_theme: light` did nothing).
@@ -103,16 +109,21 @@ LIGHT_THEME='{"background":"#eff1f5","foreground":"#4c4f69","cursor":"#dc8a78"}'
 
 cd_work() { cd /homeassistant 2>/dev/null || cd /; }
 
-# ttyd is not exec'd: this script stays PID 1's child so a Supervisor stop
-# reaches it (see on_stop) and can wind Claude down before the container is
-# torn down. It still exits with ttyd's status, so ttyd dying ends the
-# container exactly as before. The subshell resets INT/QUIT, which bash
+# ttyd binds loopback only (127.0.0.1:7680) and socat exposes ingress port 7681
+# exclusively to the Supervisor ingress proxy (172.30.32.2), so no other add-on
+# on the shared hassio bridge can reach the writable root terminal.
+#
+# Neither process is exec'd: this script stays PID 1's child so a Supervisor
+# stop reaches it (see on_stop) and can wind Claude down before the container
+# is torn down. Exiting if either process dies ensures the container never runs
+# with an unreachable terminal. The subshells reset INT/QUIT, which bash
 # ignores in background jobs; ttyd's ptys would otherwise inherit that.
 start_ttyd() {
   cd_work
-  info "Starting web terminal (ttyd) on port 7681"
+  mkdir -p "$RUN_DIR" 2>/dev/null || true
+  info "Starting web terminal (ttyd) on 127.0.0.1:${TTYD_INTERNAL_PORT}, ingress proxy on :${TTYD_PORT} (allowing ${TTYD_INGRESS_IP} only)"
   # shellcheck disable=SC2086  # SHELL_CMD is intentionally word-split
-  ( trap - INT QUIT; exec ttyd --port 7681 --writable --ping-interval 30 --max-clients 5 \
+  ( trap - INT QUIT; exec ttyd --interface 127.0.0.1 --port "$TTYD_INTERNAL_PORT" --writable --ping-interval 30 --max-clients 5 \
     --index /usr/share/ttyd/index.html \
     -t "fontSize=${FONT_SIZE:-14}" \
     -t fontFamily=Monaco,Consolas,monospace \
@@ -121,15 +132,29 @@ start_ttyd() {
     -t "theme=${COLORS:-$DARK_THEME}" \
     ${SHELL_CMD:-bash --login} ) &
   TTYD_PID=$!
-  wait "$TTYD_PID"
+  ( trap - INT QUIT; exec socat \
+    "TCP4-LISTEN:${TTYD_PORT},bind=0.0.0.0,reuseaddr,fork,range=${TTYD_INGRESS_IP}/32" \
+    "TCP4:127.0.0.1:${TTYD_INTERNAL_PORT}" ) &
+  TTYD_PROXY_PID=$!
+  printf '%s\n' "$TTYD_PROXY_PID" > "$TTYD_PROXY_PIDFILE" 2>/dev/null || true
+  wait -n "$TTYD_PID" "$TTYD_PROXY_PID"
   local rc=$?
-  if [ "$rc" -eq 0 ]; then
-    info "ttyd exited cleanly; stopping the add-on"
+  if ! kill -0 "$TTYD_PID" 2>/dev/null; then
+    TTYD_PID=""
+    if [ "$rc" -eq 0 ]; then
+      info "ttyd exited cleanly; stopping the add-on"
+    else
+      err "ttyd exited with status $rc; stopping the add-on (if this repeats, the boot loop starts here)"
+    fi
   else
-    err "ttyd exited with status $rc; stopping the add-on (if this repeats, the boot loop starts here)"
+    TTYD_PROXY_PID=""
+    rm -f "$TTYD_PROXY_PIDFILE" 2>/dev/null
+    err "ttyd ingress proxy (socat) exited with status $rc; stopping the add-on"
+    [ "$rc" -eq 0 ] && rc=1
   fi
+  stop_ttyd
   stop_update_watcher
-  shutdown_jobs   # ttyd died on its own: don't orphan the endpoint or in-flight runs
+  shutdown_jobs   # ttyd or its proxy died on its own: don't orphan the endpoint or in-flight runs
   exit $rc
 }
 on_abort() {
@@ -188,16 +213,31 @@ stop_update_watcher() {
   UPDATE_WATCHER_PID=""
 }
 stop_ttyd() {
-  [ -n "$TTYD_PID" ] || return 0
-  kill -TERM "$TTYD_PID" 2>/dev/null
-  local i
-  for ((i = 0; i < 10; i++)); do
-    kill -0 "$TTYD_PID" 2>/dev/null || break
-    sleep 0.5
-  done
-  kill -KILL "$TTYD_PID" 2>/dev/null
-  wait "$TTYD_PID" 2>/dev/null
-  TTYD_PID=""
+  local i proxy_pid=$TTYD_PROXY_PID
+  rm -f "$TTYD_PROXY_PIDFILE" 2>/dev/null
+  if [ -n "$proxy_pid" ]; then
+    kill -TERM "$proxy_pid" 2>/dev/null
+    TTYD_PROXY_PID=""
+  fi
+  if [ -n "$TTYD_PID" ]; then
+    kill -TERM "$TTYD_PID" 2>/dev/null
+    for ((i = 0; i < 10; i++)); do
+      kill -0 "$TTYD_PID" 2>/dev/null || break
+      sleep 0.5
+    done
+    kill -KILL "$TTYD_PID" 2>/dev/null
+    wait "$TTYD_PID" 2>/dev/null
+    TTYD_PID=""
+  fi
+  if [ -n "$proxy_pid" ]; then
+    for ((i = 0; i < 4; i++)); do
+      kill -0 "$proxy_pid" 2>/dev/null || break
+      sleep 0.5
+    done
+    kill -KILL "$proxy_pid" 2>/dev/null
+    pkill -TERM -P "$proxy_pid" 2>/dev/null || true
+    wait "$proxy_pid" 2>/dev/null
+  fi
 }
 # Claude Jobs stop path (Appendix A.1). Every run is tracked by exactly one file,
 # $RUN_DIR/jobs/<name>.pgid = {"pgid": <runner group>, "child_pgid": <timeout+

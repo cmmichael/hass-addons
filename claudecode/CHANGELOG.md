@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.65-con.40] - 2026-12-28
+
+### Security
+- Web terminal (`ttyd`): bind `ttyd` to loopback only (`127.0.0.1:7680`) and front
+  ingress port `7681` with `socat` restricted to the Home Assistant Supervisor
+  ingress proxy (`172.30.32.2/32`), blocking sibling add-ons on the shared
+  `hassio` Docker bridge from connecting directly to the writable root terminal
+  (including during `on_abort` emergency fallback). Stop both processes cleanly
+  on shutdown or if either exits, and update `HEALTHCHECK` to verify both `ttyd`
+  and the ingress proxy.
+
 ## [1.2.65-con.39] - 2026-11-23
 
 Claude Code was being installed every 30 minutes at the release already
