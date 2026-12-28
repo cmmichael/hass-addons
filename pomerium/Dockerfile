@@ -2,14 +2,14 @@
 # FROM line (stage-scoped ARGs are not visible to FROM instructions).
 # Supervisor always passes it from build.yaml; the default only makes a bare
 # `docker build pomerium/` work for local testing.
-ARG BUILD_FROM=ghcr.io/home-assistant/amd64-base-debian:bookworm
+ARG BUILD_FROM=ghcr.io/home-assistant/amd64-base-debian:trixie
 
 # Pomerium's official image is distroless (no package manager, no jq), so it
 # can't consume /data/options.json directly. Instead, copy the multi-arch
 # binary out of the pinned official image into the HA Debian base. Debian,
 # not Alpine: the embedded Envoy that pomerium execs at runtime needs glibc
 # (see build.yaml).
-FROM pomerium/pomerium:v0.33.6 AS pomerium
+FROM pomerium/pomerium:v0.34.4@sha256:640d7a664424f34827b88309800043fa2cb16c3c5839ced7cb30a55ce2bf01b7 AS pomerium
 
 FROM ${BUILD_FROM}
 

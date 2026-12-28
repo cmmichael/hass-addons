@@ -2,6 +2,32 @@
 
 All notable changes to this add-on will be documented in this file.
 
+## [0.1.2] - 2026-12-28
+
+### Security
+- Pomerium `v0.33.6` -> `v0.34.4` (pinned by multi-arch digest) and HA Debian base
+  `bookworm` -> `trixie` (matching upstream's move to `debian13` glibc) (H-1):
+  - Fixes `GHSA-fr88-cxv8-762p` (quoted email with extra `@` bypassing
+    `domain: {is: ...}` / `allowed_domains` rules).
+  - Fixes `CVE-2026-135300` (missing `client_secret_basic` verification on the
+    MCP token endpoint) and `GHSA-2mw7-pp2q-hw2f` (Kubernetes impersonation header
+    bypass on `kubernetes_service_account_token` routes).
+  - Includes `v0.34.3` MCP security fixes (OAuth callback caller verification,
+    case-insensitive HTTP method bypass on `mcp_tool`, per-route MCP token
+    scoping, Authorize gRPC caller hardening) and `v0.34.4` removal of legacy
+    `x-pomerium-set-cookie` header forwarding.
+  - **Upgrade notes**: Official Pomerium binaries/images from `v0.34.0` onward
+    are distributed under the Pomerium Community Edition License; GitHub IdP
+    `user_id` changed from `login` to `node_id` (`file`-mode policies); existing
+    MCP clients must re-authorize after upgrading.
+- `run.sh` & `config.yaml` hardening (L-10):
+  - Read `cookie_secret` via `jq --rawfile` instead of passing it on `jq`'s argv.
+  - Confine `certfile`/`keyfile` via `realpath -e` so they cannot escape `/ssl`.
+  - Mount `addon_config:ro` instead of `addon_config:rw`.
+  - Scrub any `user:pass@` userinfo from logged route URLs, make the `example.com`
+    placeholder guard case-insensitive, and treat `cookie_secret: null`/`~` as
+    unset in `file` mode.
+
 ## [0.1.1] - 2026-10-27
 
 ### Changed

@@ -24,7 +24,6 @@ if [ ! -s "$COOKIE_SECRET_FILE" ]; then
     log INFO "Generating new cookie_secret (persisted in /data)"
     head -c 32 /dev/urandom | base64 | tr -d '\n' > "$COOKIE_SECRET_FILE"
 fi
-COOKIE_SECRET=$(cat "$COOKIE_SECRET_FILE")
 
 CONFIG_MODE=$(jq -r '.config_mode // "options"' "$OPTIONS")
 
@@ -41,13 +40,16 @@ if [ "$CONFIG_MODE" = "file" ]; then
     # so only inject COOKIE_SECRET when the file does not set a non-empty
     # cookie_secret / cookie_secret_file itself. Accepts block style
     # (`cookie_secret: x`), quoted keys and JSON/flow style
-    # (`"cookie_secret": "x"`, `{cookie_secret: x}`); an empty value
-    # (`cookie_secret: ""` or a bare `cookie_secret:`) counts as unset so the
-    # managed secret is used instead of Pomerium's random per-start fallback.
-    if grep -Eq "^[[:space:]{]*[\"']?cookie_secret(_file)?[\"']?[[:space:]]*:[[:space:]]*(\"[^\"]|'[^']|[^\"'#[:space:]])" "$USER_CONFIG"; then
+    # (`"cookie_secret": "x"`, `{cookie_secret: x}`); an empty or null value
+    # (`cookie_secret: ""`, `cookie_secret: null`, `cookie_secret: ~`, or bare
+    # `cookie_secret:`) counts as unset so the managed secret is used instead
+    # of Pomerium's random per-start fallback.
+    if grep -Eq "^[[:space:]{]*[\"']?cookie_secret(_file)?[\"']?[[:space:]]*:[[:space:]]*(\"[^\"]|'[^']|[^\"'#[:space:]])" "$USER_CONFIG" \
+        && ! grep -Eiq "^[[:space:]{]*[\"']?cookie_secret(_file)?[\"']?[[:space:]]*:[[:space:]]*(null|~)([[:space:]]*(#.*)?|[},].*)$" "$USER_CONFIG"; then
         log INFO "cookie_secret is set in $USER_CONFIG - not injecting the add-on managed one"
     else
         log INFO "No cookie_secret in file - injecting the add-on managed one via environment"
+        COOKIE_SECRET=$(cat "$COOKIE_SECRET_FILE")
         export COOKIE_SECRET
     fi
     exec pomerium --config "$USER_CONFIG"
@@ -55,6 +57,8 @@ fi
 
 # --- Options mode: generate pomerium.yaml from add-on options ---
 AUTOCERT=$(jq -r '.autocert' "$OPTIONS")
+CERT_PATH=""
+KEY_PATH=""
 if [ "$AUTOCERT" != "true" ]; then
     CERTFILE=$(jq -r '.certfile // ""' "$OPTIONS")
     KEYFILE=$(jq -r '.keyfile // ""' "$OPTIONS")
@@ -63,22 +67,37 @@ if [ "$AUTOCERT" != "true" ]; then
         log ERROR "Either enable autocert or point certfile/keyfile at files under /ssl."
         exit 1
     fi
-    for f in "/ssl/$CERTFILE" "/ssl/$KEYFILE"; do
-        if [ ! -f "$f" ]; then
-            log ERROR "Certificate file not found: $f"
+    SSL_ROOT=$(realpath -e /ssl 2>/dev/null || echo "/ssl")
+    for pair in "certfile:$CERTFILE" "keyfile:$KEYFILE"; do
+        kind=${pair%%:*}
+        rel=${pair#*:}
+        resolved=$(realpath -e -- "/ssl/$rel" 2>/dev/null || true)
+        if [ -z "$resolved" ] || [ ! -f "$resolved" ]; then
+            log ERROR "Certificate file not found: /ssl/$rel"
             exit 1
         fi
+        case "$resolved" in
+            "$SSL_ROOT"/*) ;;
+            *)
+                log ERROR "$kind resolves outside /ssl: $rel"
+                exit 1
+                ;;
+        esac
+        if [ "$kind" = "certfile" ]; then CERT_PATH="$resolved"; else KEY_PATH="$resolved"; fi
     done
 fi
 
 # Pomerium parses the config file as YAML and JSON is valid YAML, so the jq
 # output is written directly as the config (no YAML conversion step needed).
-jq --arg cookie "$COOKIE_SECRET" '
+# Read cookie_secret via --rawfile so the secret never appears in jq's argv.
+jq --rawfile cookie "$COOKIE_SECRET_FILE" \
+   --arg cert_path "$CERT_PATH" \
+   --arg key_path "$KEY_PATH" '
   def nonempty: (. // "") != "";
 
   {
     address: ":443",
-    cookie_secret: $cookie,
+    cookie_secret: ($cookie | rtrimstr("\n")),
     log_level: (.log_level // "info"),
     routes: ((.routes // []) | map(
       {
@@ -102,7 +121,7 @@ jq --arg cookie "$COOKIE_SECRET" '
        {autocert: true, autocert_dir: "/data/autocert"}
        + (if (.autocert_staging // false) then {autocert_use_staging: true} else {} end)
      else
-       {certificate_file: ("/ssl/" + .certfile), certificate_key_file: ("/ssl/" + .keyfile)}
+       {certificate_file: $cert_path, certificate_key_file: $key_path}
      end)
   + (if (.http_redirect == null or .http_redirect) then {http_redirect_addr: ":80"} else {} end)
   # Optional strings: emit only the non-empty ones so Pomerium defaults apply
@@ -117,15 +136,17 @@ if [ "$ROUTE_COUNT" -eq 0 ]; then
 fi
 
 log INFO "Routes:"
-jq -r '.routes[] |
-    "  " + .from + "  ->  " + .to +
+jq -r '
+  def scrub_url: sub("^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]+@"; "\\1[REDACTED]@");
+  .routes[] |
+    "  " + (.from | scrub_url) + "  ->  " + (.to | scrub_url) +
     (if .policy then "" else "  [WARN: no access policy - all requests DENIED. Set allowed_users, allowed_domains, or allow_any_authenticated_user]" end)' \
     "$GENERATED"
 
 # Refuse to start on the shipped placeholder: with autocert enabled Pomerium
 # would otherwise place real Let's Encrypt orders for example.com, fail, and
 # retry forever.
-if jq -e '[.routes[].from | select(test("[./]example\\.com([:/]|$)"))] | length > 0' "$GENERATED" > /dev/null; then
+if jq -e '[.routes[].from | select(test("[./]example\\.com([:/]|$)"; "i"))] | length > 0' "$GENERATED" > /dev/null; then
     log ERROR "A route still uses the placeholder domain example.com."
     log ERROR "Set every route's 'from' to a domain you own (Configuration tab) and start the add-on again."
     exit 1
