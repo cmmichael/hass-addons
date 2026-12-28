@@ -63,7 +63,7 @@ the package not included) and while no session runs. -->
       var a = document.createElement('a'), name = document.createElement('b'), state = document.createElement('span');
       var id = /^cse_[A-Za-z0-9]+$/.test(s.id || '') ? s.id : null;
       a.href = id ? 'https://claude.ai/code/session_' + id.slice(4) : 'https://claude.ai/code';
-      a.target = '_blank'; a.rel = 'noopener';
+      a.target = '_blank'; a.rel = 'noopener noreferrer';
       a.className = s.state === 'busy' ? 'busy' : '';
       name.textContent = s.server_session ? 'Server\u2019s own session' : s.title || 'Session ' + (i + 1);
       name.title = [s.server_session ? s.title : null, id || 'pid ' + s.pid].filter(Boolean).join(' \u00b7 ');

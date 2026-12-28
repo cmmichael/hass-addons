@@ -39,18 +39,25 @@ g() { git -c core.quotePath=false "$@"; }
 # this is the backstop for a blacklist one, a `git add -f`, or a file tracked before the
 # .gitignore existed (ignoring a tracked file does nothing — `git rm --cached` it).
 secret_hits=$(g ls-files | grep -E \
-  -e '(^|/)secrets\.yaml$' \
+  -e '(^|/)secrets?\.ya?ml$' \
   -e '^\.cloud/' \
-  -e '^\.storage/(auth|auth_provider\..*|auth_module\..*|core\.config_entries|application_credentials|cloud|mobile_app|onboarding)$' \
-  -e '^claudecode_jobs\.yaml$' \
-  -e '^\.claudecode/(\.credentials\.json.*|\.claude\.json.*|gh/.*|projects/.*|sessions/.*|session-env/.*|history\.jsonl|jobs/(state|logs)/.*|jobs/_notify\.yaml)$' \
+  -e '^\.storage/(auth|auth_provider\..*|auth_module\..*|core\.config_entries|application_credentials|cloud|mobile_app|onboarding|backup|homekit.*)$' \
+  -e '(^|/)claudecode_jobs\.yaml$' \
+  -e '^claude-login-url\.txt$' \
+  -e '^\.claudecode/(\.credentials\.json.*|\.claude\.json.*|settings\.json\.corrupt\..*|config/.*|task-logs/.*|gh/.*|projects/.*|sessions/.*|session-env/.*|history\.jsonl|jobs/(state|logs)/.*|jobs/_notify\.yaml)$' \
   -e '(^|/)zigbee\.db' \
+  -e '(^|/)zigbee2mqtt/configuration\.yaml$' \
   -e '(^|/)home-assistant_v2\.db' \
   -e '(^|/)coordinator_backup\.json$' \
   -e '(^|/)SERVICE_ACCOUNT\.json$' \
-  -e '\.(pem|key|p12|pfx|jks|ppk|kdbx|token)$' )
-# Key material under any name (a Google service-account JSON, an SSH key pasted into YAML).
-key_hits=$(g grep --cached -l -I -E -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' -- . \
+  -e '(^|/)[^/]*service[_-]account[^/]*\.json$' \
+  -e '(^|/)\.env($|\.)' \
+  -e '\.env$' \
+  -e '(^|/)\.ssh/' \
+  -e '(^|/)id_(rsa|ed25519|ecdsa|dsa)' \
+  -e '\.(pem|key|p12|pfx|jks|ppk|kdbx|token|session)$' )
+# Key material under any name (a Google service-account JSON, an SSH key or PGP key pasted into YAML).
+key_hits=$(g grep --cached -l -I -E -e '-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----' -- . \
   ':(exclude)custom_components' ':(exclude)www/community' 2>/dev/null)
 secret_hits=$(printf '%s\n%s\n' "$secret_hits" "$key_hits" | sort -u | sed '/^$/d')
 if [ -n "$secret_hits" ]; then
@@ -77,7 +84,7 @@ g diff --cached --name-only -z --diff-filter=ACMR -- \
 # Restoring a repo where lovelace_dashboards is tracked but a dashboard's own config is
 # ignored brings that dashboard back as an empty shell.
 if have python3; then
-  python3 - "$tmp" <<'PY' || fail=1
+  python3 -P - "$tmp" <<'PY' || fail=1
 import json, os, re, subprocess, sys
 
 tmp = sys.argv[1]

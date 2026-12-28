@@ -2,6 +2,70 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.65-con.41] - 2026-12-30
+
+### Security
+- Startup (`claudecode-start`): disable bash xtrace inside `publish_endpoint_error()`
+  and the job-endpoint respawn loop so `SUPERVISOR_TOKEN` is never logged when
+  `debug_logging: true`, and pass `Authorization: Bearer` headers via stdin
+  (`curl -H @-`) in `claudecode-start`, `stdin-runner.sh`, and
+  `playwright-mcp-launch` instead of command-line argv (H-3).
+- `stdin-runner.sh`: create `LOG_DIR`/`RUN_DIR` (`0700`) and runner files/logs
+  (`0600`) under `umask 077` while restoring the caller's umask before launching
+  `claude`, pass `RUN_DIR` and timeout as positional parameters to
+  `setsid bash -c`, feed prompts on stdin (out of argv and immune to `-` option
+  injection), restrict `prompt_file` to approved roots (`/share`, `/config`,
+  `/homeassistant`) and reject sensitive paths, require JSON object payloads,
+  bound `run_id` length to 120 chars, validate `PGID` and `MAX_MINUTES`, and
+  redact `SUPERVISOR_TOKEN`/`HA_TOKEN` from a wider tail window before slicing
+  `output_tail` (M-9).
+- `claude-login-url`: require a `/` host boundary after the allowed Anthropic host
+  so lookalike domains or `@` userinfo cannot match, and write the file atomically
+  under `umask 077` without following symlinks (M-10).
+- Git kit (`gitignore`, `pre-commit`, `git_backup.sh`): unanchor
+  `claudecode_jobs.yaml` (catching copies in `packages/`), add
+  `/claude-login-url.txt`, `secrets.yml`, `secret.yaml`, `.storage/backup`,
+  `.storage/homekit*`, `.env*`, `.ssh/`, `id_ecdsa*`/`id_dsa*` (excluding `.pub`
+  in `pre-commit`), `*.session`, `*service[_-]account*.json`, corrupt/config/
+  task-log `.claudecode` paths, and PGP private key blocks; block
+  `zigbee2mqtt/configuration.yaml` in `pre-commit` unless explicitly negated in
+  `.gitignore` (`!/zigbee2mqtt/configuration.yaml`); add a staged-path guard
+  (unstages matching additions/edits while still committing/pushing clean
+  changes) and URL-userinfo redaction to `git_backup.sh` (M-8).
+- `ha-ws`: restrict `HA_WS_HOST` to `supervisor` or loopback, cap handshake headers
+  at 64 KiB, verify `Sec-WebSocket-Accept`, use `min(65536, ...)` reads, and bound
+  incoming WebSocket messages to 64 MiB (L-5).
+- `playwright-mcp-launch`: anchor the add-on slug regex to `(^|_)playwright-browser$`,
+  validate the resolved hostname, and strip `SUPERVISOR_TOKEN`/`HA_TOKEN` before
+  exec'ing `playwright-mcp` (L-6).
+- Update watcher & session scripts: strip tokens when running `--version` probes,
+  anchor Claude binary prefix and exact `claude-auto-launch` argv, validate
+  `TMUX_PANE`, timestamp files (without leading-zero octal issues), and process
+  groups `> 1` (L-7).
+- Hardening: add `noreferrer` to `sessions-badge.html` links (L-1), chmod
+  `PERSIST_DIR/{config,gh}` (`0700`) and `.claude.json` (`0600`) (L-2), parse
+  `extra_npm_packages` safely into an array with `--` and stripped tokens, pass
+  `-P` to `python3 -c`/`python3 -` (L-3), drop unused `auth_api: true` from
+  `config.yaml` and also scrub legacy `HA_TOKEN` in `scrub_legacy_token()` (L-9),
+  and expand the `trusted_networks` reverse-proxy warning in `README.md` (M-15).
+
+### Changed
+- `PATH`: `/homeassistant/.claudecode/npm-global/bin` is now appended rather than
+  prepended so `extra_npm_packages` cannot shadow bundled system binaries (L-3).
+- `stdin-runner.sh`: `prompt_file` now accepts only existing regular files
+  resolving under `/share`, `/config`, or `/homeassistant` (excluding `.storage/`,
+  `.claudecode/`, `.ssh/`, `.cloud/`, and secret/key/env files); paths outside
+  those roots (such as `/media` or `/data`) as well as missing files now return
+  `error: "prompt_file not allowed"`, and `run_id` is capped at 120 characters.
+- Git kit: `pre-commit` now refuses `.env*`, `*.session`, `id_*` (excluding
+  `.pub`), and `zigbee2mqtt/configuration.yaml` unless explicitly negated in
+  `.gitignore`; existing installs using `/homeassistant/shell/git_backup.sh` must
+  re-copy the updated template to pick up the staged-path guard and URL redaction.
+
+### Fixed
+- `claudecode-start`: remove the dead post-`SIGKILL` `pkill -TERM -P "$proxy_pid"`
+  line in `stop_ttyd()`.
+
 ## [1.2.65-con.40] - 2026-12-28
 
 ### Security

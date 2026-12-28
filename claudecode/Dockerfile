@@ -215,8 +215,9 @@ RUN echo "${BUILD_VERSION:-dev}" > /etc/claudecode-addon-version
 RUN echo 'source ~/.bashrc' > /root/.profile
 
 # Set up PATH. The extra_npm_packages install dir is on the persistent HA
-# volume so user-installed MCP servers survive add-on rebuilds.
-ENV PATH="/root/.local/bin:/homeassistant/.claudecode/npm-global/bin:${PATH}"
+# volume so user-installed MCP servers survive add-on rebuilds; append it so it
+# cannot shadow system binaries.
+ENV PATH="/root/.local/bin:${PATH}:/homeassistant/.claudecode/npm-global/bin"
 
 # npm's cache on /data, so the Claude Code release the add-on updated itself
 # to survives a restart (every restart recreates the container): at boot,

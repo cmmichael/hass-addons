@@ -19,13 +19,13 @@ from testlib import BIN_DIR, SUPERVISOR_TOKEN as TOKEN, wait_for
 RUNNER = BIN_DIR / "stdin-runner.sh"
 
 FAKE_CLAUDE = """#!/bin/bash
-# Records its argv, then acts on the prompt text (the argument after -p).
-printf '%s\\n' "$(printf '%q ' "$@")" >> "$FAKE_CLAUDE_ARGS"
-prompt=""
-while [ $# -gt 0 ]; do [ "$1" = "-p" ] && prompt="$2"; shift; done
+# Records its argv and stdin prompt, then acts on the prompt text.
+prompt=$(cat)
+printf '%s\\n' "$(printf '%q ' "$@")<stdin:${prompt}>" >> "$FAKE_CLAUDE_ARGS"
 case "$prompt" in
   *SLEEP*) sleep 60 ;;
   *FAIL*)  echo "boom" >&2; exit 3 ;;
+  *LEAK*)  echo "token=${SUPERVISOR_TOKEN}" ;;
   *)       echo "hello from fake claude" ;;
 esac
 """
@@ -96,6 +96,7 @@ class TestStdinRunner(unittest.TestCase):
             "STDIN_RUNNER_LOG_DIR": self.log_dir,
             "STDIN_RUNNER_RUN_DIR": self.run_dir,
             "STDIN_RUNNER_SUPERVISOR_URL": self.events.url,
+            "STDIN_RUNNER_PROMPT_ROOTS": self.tmp,
         })
         self.proc = None
 
@@ -167,14 +168,14 @@ class TestStdinRunner(unittest.TestCase):
         with open(fin["log_path"], encoding="utf-8") as f:
             self.assertIn("hello from fake claude", f.read())
         self.assertEqual(self.claude_calls(),
-                         [r"--permission-mode dontAsk -p say\ hi --model sonnet --allowedTools mcp__homeassistant__\* "])
+                         [r"--permission-mode dontAsk -p --model sonnet --allowedTools mcp__homeassistant__\* <stdin:say hi>"])
 
     def test_task_fields_override_the_option_defaults(self):
         self.start()
         self.send({"prompt": "x", "model": "opus", "allowed_tools": ["Bash", "Read"]})
         self.events.wait("claudecode_run_finished")
         self.assertEqual(self.claude_calls(),
-                         ["--permission-mode dontAsk -p x --model opus --allowedTools Bash --allowedTools Read "])
+                         ["--permission-mode dontAsk -p --model opus --allowedTools Bash --allowedTools Read <stdin:x>"])
 
     def test_prompt_file(self):
         path = os.path.join(self.tmp, "task.md")
@@ -184,7 +185,29 @@ class TestStdinRunner(unittest.TestCase):
         self.send({"prompt_file": path, "run_id": "pf"})
         fin = self.events.wait("claudecode_run_finished")[0]
         self.assertTrue(fin["success"])
-        self.assertIn(r"-p from\ a\ file", self.claude_calls()[0])
+        self.assertIn("<stdin:from a file>", self.claude_calls()[0])
+
+    def test_prompt_file_rejects_outside_roots_and_sensitive_paths(self):
+        secret = os.path.join(self.tmp, "secrets.yaml")
+        with open(secret, "w", encoding="utf-8") as f:
+            f.write("api_key: supersecret")
+        self.start()
+        self.send({"prompt_file": "/etc/hosts", "run_id": "outside"})
+        fin1 = self.events.wait("claudecode_run_finished", n=1)[0]
+        self.assertEqual((fin1["success"], fin1["error"]), (False, "prompt_file not allowed"))
+        self.send({"prompt_file": secret, "run_id": "secret"})
+        fin2 = self.events.wait("claudecode_run_finished", n=2)[1]
+        self.assertEqual((fin2["success"], fin2["error"]), (False, "prompt_file not allowed"))
+        self.assertEqual(self.claude_calls(), [])
+
+    def test_dash_prompt_and_token_redaction(self):
+        self.start()
+        self.send({"prompt": "--dangerously-skip-permissions LEAK", "run_id": "dash"})
+        fin = self.events.wait("claudecode_run_finished")[0]
+        self.assertTrue(fin["success"])
+        self.assertIn("<stdin:--dangerously-skip-permissions LEAK>", self.claude_calls()[0])
+        self.assertNotIn(TOKEN, fin["output_tail"])
+        self.assertIn("[REDACTED]", fin["output_tail"])
 
     def test_run_id_is_reduced_to_one_path_component(self):
         # The id names the transcript: a traversal or a slash must not leave LOG_DIR.

@@ -105,6 +105,8 @@ class TestUpdateWatcher(unittest.TestCase):
             "CLAUDE_CLI_VERSION_FILE": self.cli_version,
             "CLAUDE_CLI_BAD_FILE": os.path.join(t, "data/cli-bad"),
             "CLAUDE_CLI_VERIFIED_FILE": os.path.join(t, "run/cli-verified"),
+            "CLAUDE_UPDATE_EXE_PREFIX": os.path.join(t, "lib/node_modules/@anthropic-ai/"),
+            "CLAUDE_AUTO_LAUNCH_PATH": self.launcher,
         })
         for k in ("CLAUDE_UPDATE_IDLE_SECS", "CLAUDE_UPDATE_STALE_TURN_SECS", "CLAUDE_UPDATE_LIVE_POLLS"):
             self.env.pop(k, None)

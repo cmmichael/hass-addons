@@ -54,9 +54,11 @@ class KitRepo(unittest.TestCase):
 
 class TestGitignoreTemplate(KitRepo):
     def test_credentials_are_ignored(self):
-        for rel in ("secrets.yaml", "esphome/secrets.yaml", ".cloud/x", "claudecode_jobs.yaml",
+        for rel in ("secrets.yaml", "secrets.yml", "esphome/secrets.yaml", "zigbee2mqtt/secret.yaml",
+                    ".cloud/x", "claudecode_jobs.yaml", "packages/claudecode_jobs.yaml", "claude-login-url.txt",
                     ".storage/auth", ".storage/auth_provider.homeassistant", ".storage/core.config_entries",
                     ".storage/application_credentials", ".storage/mobile_app", ".storage/some_integration_token",
+                    ".storage/backup",
                     ".claudecode/.credentials.json", ".claudecode/.claude.json", ".claudecode/gh/hosts.yml",
                     ".claudecode/projects/p/memory/MEMORY.md", ".claudecode/jobs/state/x.json",
                     ".claudecode/jobs/logs/x.jsonl", ".claudecode/jobs/_notify.yaml",
@@ -64,7 +66,7 @@ class TestGitignoreTemplate(KitRepo):
                     "home-assistant.log", "ssl/server.key", "cert.pem",
                     "zigbee2mqtt/coordinator_backup.json", "zigbee2mqtt/configuration.yaml",
                     "SERVICE_ACCOUNT.json", "my-service-account-1234.json", ".google.token", "nest.conf",
-                    ".env"):
+                    ".env", ".env.local", "id_ecdsa", "id_dsa"):
             self.assertTrue(self.ignored(rel), rel)
 
     def test_valuable_files_are_tracked(self):
@@ -100,10 +102,16 @@ class TestPreCommit(KitRepo):
 
     def test_unignored_token_store_is_refused(self):
         (self.repo / ".gitignore").write_text("")          # a blacklist-less repo
-        write(self.repo, ".storage/core.config_entries")
+        for rel in (".storage/core.config_entries", ".storage/backup",
+                    "packages/claudecode_jobs.yaml", "claude-login-url.txt",
+                    ".env.prod", "foo_service_account.json", ".claudecode/settings.json.corrupt.123"):
+            write(self.repo, rel)
         r = self.precommit()
         self.assertEqual(r.returncode, 1)
-        self.assertIn(".storage/core.config_entries", r.stdout)
+        for rel in (".storage/core.config_entries", ".storage/backup",
+                    "packages/claudecode_jobs.yaml", "claude-login-url.txt",
+                    ".env.prod", "foo_service_account.json", ".claudecode/settings.json.corrupt.123"):
+            self.assertIn(rel, r.stdout)
 
     def test_ignored_dashboard_is_refused(self):
         with open(self.repo / ".gitignore", "a") as f:
@@ -142,10 +150,12 @@ class TestPreCommit(KitRepo):
     def test_private_key_under_any_name_is_refused(self):
         write(self.repo, "google/creds.json", json.dumps(
             {"private_key": "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n"}))
+        write(self.repo, "gpg.asc", "-----BEGIN PGP PRIVATE KEY BLOCK-----\nAAAA\n")
         write(self.repo, "custom_components/x/tests/fixture.txt", "-----BEGIN RSA PRIVATE KEY-----\n")
         r = self.precommit()
         self.assertEqual(r.returncode, 1)
         self.assertIn("  google/creds.json", r.stdout)
+        self.assertIn("  gpg.asc", r.stdout)
         self.assertNotIn("custom_components", r.stdout)
 
     def test_staged_content_is_checked_not_the_working_tree(self):

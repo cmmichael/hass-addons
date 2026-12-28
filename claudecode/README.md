@@ -157,7 +157,7 @@ homeassistant:
 
 Restart HA. Now every request from the playwright-browser container is silently authenticated as that user — Claude can navigate the dashboard, take screenshots, exercise frontend JS, etc.
 
-**Security note:** this trusts *every* add-on on that subnet. Fine on a single-user HA where you control all the add-ons; reconsider if you run untrusted add-ons.
+**Security note:** this trusts *every* container on the add-on subnet (`172.30.32.0/23`), including reverse-proxy add-ons (such as Pomerium, NGINX, or Cloudflare Tunnel) and `playwright-browser` itself. If a reverse-proxy add-on forwards external requests without `use_x_forwarded_for: true` and `trusted_proxies` properly configured in Home Assistant's `http:` section, external clients appear to come from `172.30.32.0/23` and can silently bypass Home Assistant login as the configured user. Prefer logging in explicitly inside the browser, or — if you do use `trusted_networks` — restrict it to a dedicated **non-admin** HA user and double-check your reverse proxy's `X-Forwarded-For` configuration before enabling `allow_bypass_login: true`.
 
 If you only need API access (entity state, service calls, history), the existing `hass-mcp` server already handles that with the `SUPERVISOR_TOKEN` — no browser, no trusted_networks.
 
