@@ -33,7 +33,8 @@ import os
 import sys
 import pathlib
 
-_LIB = os.environ.get("CLAUDE_JOB_LIB_DIR") or str(pathlib.Path(__file__).resolve().parent.parent / "lib" / "claude-job")
+_DEFAULT_LIB = str(pathlib.Path(__file__).resolve().parent.parent / "lib" / "claude-job")
+_LIB = _DEFAULT_LIB if os.path.exists("/etc/claudecode-addon-version") else (os.environ.get("CLAUDE_JOB_LIB_DIR") or _DEFAULT_LIB)
 sys.path.insert(0, _LIB)
 import jobcommon as jc, jobdef  # noqa: E402
 
@@ -54,6 +55,7 @@ import subprocess  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
 import traceback  # noqa: E402
+import urllib.parse  # noqa: E402
 import urllib.request  # noqa: E402
 from typing import Any, Optional  # noqa: E402
 
@@ -75,7 +77,7 @@ ENVELOPE_RESULT_LOG_CAP = 2048   # 2c
 JSONL_LINE_CAP = 16 * 1024       # 2c
 DENIALS_CAP = 20
 CRED_SYNC_INTERVAL_S = 15        # mid-run credential sync throttle (run_attempt)
-NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # 127.0.0.1 never goes via a proxy
+NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), jc.NoRedirect())   # 127.0.0.1 never goes via a proxy or redirect
 
 # The abort flag: signal handlers set it, polling loops read it (R3).
 ABORT = threading.Event()
@@ -228,7 +230,7 @@ def main(argv=None) -> int:
 def normalize_name_or_die(token: str) -> str:
     """Accept the job name or its slug (names forbid '_', so the mapping is bijective)."""
     name = jobdef.name_from_token(token)
-    if not jobdef.NAME_RE.match(name) or len(name) > jobdef.NAME_MAX:
+    if not jobdef.NAME_RE.fullmatch(name) or len(name) > jobdef.NAME_MAX:
         log(f"invalid job name {token!r}: lowercase letters, digits and hyphens, at most {jobdef.NAME_MAX} chars")
         sys.exit(2)
     return name
@@ -242,7 +244,7 @@ def cmd_run(args, *, forced: bool) -> int:
     run = Run(name=args.name, trigger="manual_forced" if forced else args.trigger, forced=forced,
               run_id=args.run_id or jc.new_run_id(), json_out=args.json,
               input_file=args.input_file, input_pairs=args.input)
-    if not jobdef.RUN_ID_RE.match(run.run_id):
+    if not jobdef.RUN_ID_RE.fullmatch(run.run_id):
         log(f"--run-id must look like run-YYYYMMDDTHHMMSSZ-xxxx, got {run.run_id!r}")
         return 2
 
@@ -599,7 +601,11 @@ def fetch_time_zone(run: Run) -> str:
         with NO_PROXY_OPENER.open(req, timeout=INFLIGHT_HTTP_TIMEOUT_S) as resp:
             tz = json.load(resp).get("time_zone")
         if isinstance(tz, str) and tz:
-            return tz
+            valid = jc._valid_tz_or_utc(tz)
+            if valid == tz or tz == "UTC":
+                return valid
+            log(f"warning: HA config reported unrecognized time_zone {tz!r}; using UTC")
+            return "UTC"
         log("warning: HA config has no time_zone; using UTC")
     except Exception as exc:
         log(f"warning: could not fetch HA time zone through the broker ({exc}); using UTC")
@@ -945,6 +951,17 @@ def persist_terminal_state(run: Run, v: Verdict, notify_status: Optional[str]) -
     return state
 
 
+def _scrub_tail(run: Run, text: Optional[str]) -> Optional[str]:
+    if not text:
+        return text
+    secrets_to_scrub = [run.nonce, os.environ.get("SUPERVISOR_TOKEN") or "", jc.read_token() or ""]
+    out = str(text)
+    for secret in secrets_to_scrub:
+        if secret and len(secret) >= 8 and secret in out:
+            out = out.replace(secret, "<redacted>")
+    return out
+
+
 def build_result(run: Run, v: Verdict) -> dict:
     """2b `result`: everything the entity, the endpoint and the notifier need about this run."""
     x = v.extra
@@ -964,7 +981,8 @@ def build_result(run: Run, v: Verdict) -> dict:
         "claude_version": (run.preflight or {}).get("claude_version"), "num_turns": x.get("num_turns"),
         "permission_denials": x.get("permission_denials") or [], "validation_errors": x.get("validation_errors") or [],
         "metrics": x.get("metrics") or {}, "actions_selected": x.get("actions_selected") or [],
-        "input": run.input, "raw_tail": x.get("raw_tail"), "result_tail": x.get("result_tail"),
+        "input": run.input, "raw_tail": _scrub_tail(run, x.get("raw_tail")),
+        "result_tail": _scrub_tail(run, x.get("result_tail")),
         "holder": x.get("holder"),
     }
 
@@ -1011,15 +1029,38 @@ def fit_line(record: dict) -> dict:
     return record
 
 
+_PROXY_ENV_PREFIXES = ("HTTP_PROXY=", "HTTPS_PROXY=", "http_proxy=", "https_proxy=")
+
+
+def _redact_proxy_arg(arg: str) -> str:
+    """Strip user:password@ userinfo from proxy env vars before logging or dry-run printing (M-4)."""
+    for prefix in _PROXY_ENV_PREFIXES:
+        if arg.startswith(prefix):
+            val = arg[len(prefix):]
+            try:
+                parts = urllib.parse.urlsplit(val)
+                if parts.username is not None or parts.password is not None:
+                    host = parts.hostname or ""
+                    if ":" in host and not host.startswith("["):
+                        host = f"[{host}]"
+                    netloc = f"<redacted>@{host}" + (f":{parts.port}" if parts.port else "")
+                    return prefix + urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+            except ValueError:
+                return prefix + "<redacted>"
+    return arg
+
+
 def elide_argv(argv: Optional[list]) -> Optional[list]:
     """The prompt, schema and contract are long and reproducible; log their size (and the prompt's hash) instead.
-    The broker nonce is redacted too: worthless once the broker exits, but the log outlives the run."""
+    The broker nonce and any proxy URL credentials are redacted too: the log outlives the run."""
     if argv is None:
         return None
     out, previous = [], None
     for arg in argv:
         if arg.startswith("CLAUDE_JOB_BROKER_NONCE="):
             out.append("CLAUDE_JOB_BROKER_NONCE=<redacted>")
+        elif arg.startswith(_PROXY_ENV_PREFIXES):
+            out.append(_redact_proxy_arg(arg))
         elif previous == "-p":
             out.append(f"<prompt sha256={hashlib.sha256(arg.encode()).hexdigest()[:12]}… len={len(arg)}>")
         elif previous == "--json-schema":
@@ -1225,7 +1266,7 @@ def cmd_dry_run(args) -> int:
     argv = jobdef.claude_argv(job, prompt=prompt, schema=schema, settings_path=run.settings_path, mcp_path=run.mcp_path,
                               contract=CONTRACT_PLACEHOLDER, broker_port=0, nonce="<nonce>", tz="<ha time zone>",
                               extra_env=jobdef.network_env_passthrough())
-    argv = ["CLAUDE_JOB_BROKER_PORT=<port>" if a == "CLAUDE_JOB_BROKER_PORT=0" else a for a in argv]
+    argv = ["CLAUDE_JOB_BROKER_PORT=<port>" if a == "CLAUDE_JOB_BROKER_PORT=0" else _redact_proxy_arg(str(a)) for a in argv]
     # Prompt and contract are long Markdown; show them the way the design writes the invocation (§4.4):
     # `-p "$PROMPT"` (the "## prompt" section above) and `$(cat …/job-contract.md)`.
     command = shlex.join(str(a) for a in argv)

@@ -697,6 +697,23 @@ class TestToken(JcCase):
         self.assertEqual((self.s.data / "token").read_text(), "ab" * 32 + "\n")
         (self.s.data / "token").write_text("  \n")
         self.assertIsNone(jc.read_token())
+        # L-4: truncated / non-hex tokens are rejected
+        (self.s.data / "token").write_text("short\n")
+        self.assertIsNone(jc.read_token())
+
+    def test_markdown_media_sanitization_and_path_validation(self):
+        # H-6: Markdown images and raw HTML media tags neutralized outside fenced code blocks
+        md = "Look ![exfil](https://evil.example/x) and <img src=https://evil.example/y>\n```\n![keep](ok)\n```\n"
+        safe = jc.sanitize_markdown_media(md)
+        self.assertIn(r"\![exfil](https://evil.example/x)", safe)
+        self.assertIn("&lt;img src=https://evil.example/y>", safe)
+        self.assertIn("```\n![keep](ok)\n```", safe)
+        # M-11: invalid slug falls back safely; invalid entity_id is refused; invalid cost month not archived
+        eid, _st, _a = jc.entity_payload({"job": "health-check", "slug": "../../bad", "status": "ok", "result": {"headline": "ok"}})
+        self.assertEqual(eid, "sensor.claude_job_health_check")
+        self.assertEqual(jc.ha_post_state("sensor.a/../../core/restart", "ok", {}), (False, None))
+        jc._archive_cost_month({"month": "../../escaped", "total_usd": 1.0})
+        self.assertFalse((self.s.root / "escaped.json").exists())
 
 
 class TestPreflight(JcCase):

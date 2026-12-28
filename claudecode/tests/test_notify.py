@@ -599,7 +599,9 @@ class TestPayloadsAndCli(NotifyTestCase):
         self.assertEqual(len(lines), 1)
         parsed = json.loads(lines[0])
         self.assertEqual(parsed, {"notify_status": "error:internal:RuntimeError", "mode": "none", "sent": [],
-                                  "fallbacks": [], "errors": [{"channel": "internal", "error": "boom"}]})
+                                  "fallbacks": [], "errors": [{"channel": "internal", "error": "RuntimeError"}]})
+        self.assertNotIn("boom", out.getvalue())
+        self.assertNotIn("boom", err.getvalue())
         self.assertNotIn("last_notified", parsed)
         self.assertIn("[claude-job-notify] internal error", err.getvalue())
         self.assertEqual(self.sup.find("POST"), [])

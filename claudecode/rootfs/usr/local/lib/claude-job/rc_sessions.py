@@ -113,6 +113,9 @@ def _boot_time(proc):
     return 0
 
 
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
 def _session_id(pid, proc):
     try:
         with open(f"{proc}/{pid}/cmdline", "rb") as f:
@@ -121,7 +124,8 @@ def _session_id(pid, proc):
         return None
     for i, arg in enumerate(argv[:-1]):
         if arg == "--session-id":
-            return argv[i + 1] or None
+            val = argv[i + 1]
+            return val if _SESSION_ID_RE.fullmatch(val) else None
     return None
 
 

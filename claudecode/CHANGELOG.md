@@ -2,6 +2,65 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.65-con.42] - 2026-12-30
+
+### Security
+- Claude Jobs policy (`job-policy.json`): expand the image-shipped deny baseline to
+  cover nested `secrets.ya?ml`/`secret.ya?ml`, copied/temp `claudecode_jobs.yaml*`,
+  `claude-login-url.txt`, `.claude/**`, `zigbee2mqtt/**`, `coordinator_backup.json`,
+  `zigbee.db*`, SSH/TLS/keystore/env/service-account files, `/tmp/claudecode-task/**`,
+  `/data/claudecode/**`, `/data/npm-cache/**`, `/etc/shadow`, and `ps`/`env`/`printenv`
+  while preserving the tool-results ancestor-directory invariant (H-5).
+- Claude Jobs output: neutralize Markdown images (`![` → `&#33;[`), raw HTML tags
+  (including `<ha-qr-code>` and `<ha-mermaid-diagram>`, leaving bare `<br>` intact),
+  and fenced `mermaid` code blocks everywhere in `headline` and `detail` before
+  publishing HA entities, persistent notifications, `GET /jobs`, or
+  `GET /jobs/<tok>/detail` (H-6).
+- HTTP redirects: install a shared `NoRedirect` handler in `jobcommon.py`, `usage.py`,
+  `claude-job`, and `claude-job-notify` so `Authorization` and custom webhook headers
+  are never forwarded across 3xx redirects (M-1).
+- `_notify.yaml` & webhook errors: reject oversized `_notify.yaml`, strip PyYAML source
+  snippets from parse errors, reject control characters/CRLF in webhook URLs and header
+  names/values, return only exception class names from `webhook_once()` and
+  `internal_error_output()`, and log exception class plus stack frames (without
+  exception message text) on internal errors in `claude-job-notify` and
+  `claude-job-endpoint` (M-2, L-4).
+- `ha_broker.py`: recursively scrub nested attribute dicts/lists, redact `input_text.*`
+  and `text.*` entities with `mode: password` (including across `/history/period`
+  sublists), drop camera stream and auth keys (`rtsp_url`, `video_url`, `stream_url`,
+  `rtsp_stream`, `cookie`, `authorization`, `private_key`, `webhook_id`), scrub
+  embedded URL userinfo/`?token=` values, refuse duplicate JSON keys in
+  `template_precheck()`, avoid logging raw absolute-form targets, and reject duplicate
+  `Content-Length` headers (M-3, L-4).
+- Proxy hygiene: strip `user:pass@` userinfo from `HTTP(S)_PROXY` in `elide_argv()` and
+  `dry-run`, and set `NO_PROXY=127.0.0.1,localhost` in `hass-mcp`'s env so loopback
+  broker traffic never routes through an inherited proxy (M-4).
+- Prompt framing: escape `<` and `>` as `\u003c`/`\u003e` inside `<job-input>` JSON so
+  trigger inputs cannot break out of the data fence (M-5).
+- `render_package.py`: fail closed (exit 2) when Supervisor does not return
+  `data.hostname` instead of falling back to `socket.gethostname()` under `host_uts`,
+  and keep resolved `.git/info/exclude` paths confined to a genuine gitdir (M-6, L-8).
+- `claudecode_jobs.yaml.tmpl` & `claude-job-endpoint`: apply `{{ job | urlencode | replace('/', '%2F') }}`
+  in `rest_command` URLs, reject unexpected query strings on `POST` routes, enforce
+  64-hex tokens in `read_token()`, add `X-Content-Type-Options: nosniff`,
+  sanitize/truncate logged paths, suppress raw `log_error()`, and reject duplicate
+  `Content-Length` headers (M-7, L-4).
+- Defense-in-depth: validate `state["slug"]`, `entity_id`, and `_cost.json` `month`
+  before constructing paths (M-11); use `O_EXCL | O_NOFOLLOW` + random suffix in
+  `atomic_write_text()` and `O_NOFOLLOW` + JSON validation in
+  `reconcile_job_credentials()` (L-2); switch trailing-newline regexes to `.fullmatch()`,
+  reject `//` in `dashboard_path`, validate `TZ`, `rc_sessions` session IDs, and
+  `mobile_app_*` service names, guard Companion App command headlines, and scrub secrets
+  from `raw_tail`/`result_tail` (L-8).
+
+### Changed
+- `job-policy.json`: existing jobs that read `/homeassistant/zigbee2mqtt/` (including
+  Zigbee2MQTT logs), nested `secrets.yaml`, or `*.key`/`*.pem`/`*.env` files under
+  `/homeassistant` will now be denied those reads by the image deny baseline.
+- `read_token()`: hand-edited non-64-hex endpoint tokens are now rejected immediately
+  with `503 no_token` (matching `render_package.py` and boot-time
+  `claude-job token ensure`, which already replaced non-64-hex tokens on boot).
+
 ## [1.2.65-con.41] - 2026-12-30
 
 ### Security

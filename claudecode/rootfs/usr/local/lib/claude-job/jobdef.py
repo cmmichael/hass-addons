@@ -828,10 +828,19 @@ def load_notify_config(jobs_dir=None) -> NotifyConfig:
     except OSError as e:
         cfg.errors.append(f"cannot read: {e.strerror or e}")
         return cfg
+    if len(raw) > FILE_MAX_BYTES:
+        cfg.errors.append(f"file exceeds {FILE_MAX_BYTES} bytes")
+        return cfg
     try:
         data = yaml.safe_load(raw.decode("utf-8", "replace")) or {}
     except yaml.YAMLError as e:
-        cfg.errors.append("invalid YAML: " + str(e).replace("\n", " "))
+        # Never embed str(e) / get_snippet(): _notify.yaml holds webhook URLs and auth headers.
+        problem = getattr(e, "problem", None) or type(e).__name__
+        mark = getattr(e, "problem_mark", None)
+        if mark is not None:
+            cfg.errors.append(f"invalid YAML (line {mark.line + 1}, col {mark.column + 1}): {problem}")
+        else:
+            cfg.errors.append(f"invalid YAML: {problem}")
         return cfg
     if not isinstance(data, dict):
         cfg.errors.append("must be a YAML mapping")
@@ -883,13 +892,24 @@ def load_notify_config(jobs_dir=None) -> NotifyConfig:
             headers = webhook.get("headers", {}) or {}
             timeout_s = webhook.get("timeout_s", 10)
             ok = True
-            if url is not None and not (isinstance(url, str) and re.match(r"^https?://\S+$", url)):
+            if url is not None and not (isinstance(url, str) and re.fullmatch(r"https?://[\x21-\x7e]+", url)):
                 cfg.errors.append("webhook.url: must be an http(s) URL")
                 ok = False
             if not isinstance(headers, dict) or not all(isinstance(k, str) and isinstance(v, (str, int, float))
                                                         for k, v in headers.items()):
                 cfg.errors.append("webhook.headers: must be a mapping of header: value strings")
                 ok = False
+            else:
+                for hk, hv in headers.items():
+                    sv = str(hv)
+                    if not re.fullmatch(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+", hk):
+                        cfg.errors.append("webhook.headers: invalid header name")
+                        ok = False
+                        break
+                    if not re.fullmatch(r"[\x20-\x7e\x80-\xff]*", sv):
+                        cfg.errors.append(f"webhook.headers.{hk}: control characters are not allowed")
+                        ok = False
+                        break
             if isinstance(timeout_s, bool) or not isinstance(timeout_s, int) or not 1 <= timeout_s <= 30:
                 cfg.errors.append("webhook.timeout_s: must be an integer 1..30")
                 ok = False
@@ -898,7 +918,8 @@ def load_notify_config(jobs_dir=None) -> NotifyConfig:
                                "timeout_s": timeout_s}
     dash = data.get("dashboard_path")
     if dash is not None:
-        if isinstance(dash, str) and dash.startswith("/") and "\n" not in dash:
+        if (isinstance(dash, str) and dash.startswith("/") and not dash.startswith("//")
+                and not CONTROL_CHARS_RE.search(dash)):
             cfg.dashboard_path = dash
         else:
             cfg.errors.append("dashboard_path: must be a path starting with '/' (e.g. /lovelace/claude)")
@@ -1141,20 +1162,31 @@ def apply_input_defaults(job: JobDef, data: dict | None) -> dict:
 
 def mcp_config(job: JobDef, port: int, nonce: str) -> dict:
     """§4.5: hass-mcp pointed at the broker (`/core` suffix is load-bearing), only when the
-    job names at least one mcp__homeassistant__ tool."""
+    job names at least one mcp__homeassistant__ tool. NO_PROXY keeps loopback broker calls
+    off any inherited HTTP(S)_PROXY."""
     if not any(t.startswith("mcp__homeassistant__") for t in job.tools):
         return {"mcpServers": {}}
     return {"mcpServers": {"homeassistant": {
         "command": "hass-mcp",
-        "env": {"HA_URL": f"http://127.0.0.1:{int(port)}/core", "HA_TOKEN": nonce}}}}
+        "env": {
+            "HA_URL": f"http://127.0.0.1:{int(port)}/core",
+            "HA_TOKEN": nonce,
+            "NO_PROXY": "127.0.0.1,localhost",
+            "no_proxy": "127.0.0.1,localhost",
+        }}}}
 
 
 def assemble_prompt(job: JobDef, input_data: dict | None) -> str:
     """§4.6 prompt assembly: [typed-input fence] + body verbatim + fixed submission trailer."""
     parts = []
     if input_data:
+        encoded = (
+            json.dumps(input_data, separators=(",", ":"), ensure_ascii=False)
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+        )
         parts.append("<job-input>\n" + PROMPT_INPUT_HEADER + "\n"
-                     + json.dumps(input_data, separators=(",", ":"), ensure_ascii=False)
+                     + encoded
                      + "\n</job-input>\n")
     parts.append(job.body + "\n")
     parts.append("---\n" + PROMPT_TRAILER)
