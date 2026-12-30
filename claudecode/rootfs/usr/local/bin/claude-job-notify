@@ -30,8 +30,7 @@ webhook last, every timeout capped by what is left. Exit 0 whenever the state fi
 (channel failures and even internal errors are data); exit 2 on usage/state-file errors.
 """
 import os, sys, pathlib
-_DEFAULT_LIB = str(pathlib.Path(__file__).resolve().parent.parent / "lib" / "claude-job")
-_LIB = _DEFAULT_LIB if os.path.exists("/etc/claudecode-addon-version") else (os.environ.get("CLAUDE_JOB_LIB_DIR") or _DEFAULT_LIB)
+_LIB = os.environ.get("CLAUDE_JOB_LIB_DIR") or str(pathlib.Path(__file__).resolve().parent.parent / "lib" / "claude-job")
 sys.path.insert(0, _LIB)
 import jobcommon as jc, jobdef
 
@@ -606,7 +605,7 @@ def main(argv=None) -> int:
     try:
         out = notify(args.name, state, args.dry_run, deadline)
     except Exception as exc:  # noqa: BLE001 - the runner needs one JSON line, not a traceback
-        log(f"internal error: {type(exc).__name__}")
+        log(f"internal error: {jc.format_exc_frames(exc)}")
         out = internal_error_output(exc)
     sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
     sys.stdout.flush()

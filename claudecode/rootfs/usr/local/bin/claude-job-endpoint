@@ -61,8 +61,7 @@ _USAGE_URL, _USAGE_POLL_INTERVAL_S, _USAGE_TIMEOUT_S, plus every jobcommon path 
 are never touched on shutdown.
 """
 import os, sys, pathlib  # noqa: E401 -- shared bootstrap (breakdown §0)
-_DEFAULT_LIB = str(pathlib.Path(__file__).resolve().parent.parent / "lib" / "claude-job")
-_LIB = _DEFAULT_LIB if os.path.exists("/etc/claudecode-addon-version") else (os.environ.get("CLAUDE_JOB_LIB_DIR") or _DEFAULT_LIB)
+_LIB = os.environ.get("CLAUDE_JOB_LIB_DIR") or str(pathlib.Path(__file__).resolve().parent.parent / "lib" / "claude-job")
 sys.path.insert(0, _LIB)
 import jobcommon as jc, jobdef, rc_sessions, usage  # noqa: E401,E402
 
@@ -633,7 +632,7 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     return None
             except Exception as exc:  # noqa: BLE001 - one bad request must not kill the server
-                log(f"internal error on {self.command} {self._safe_log_path(path)}: {type(exc).__name__}")
+                log(f"internal error on {self.command} {self._safe_log_path(path)}: {jc.format_exc_frames(exc)}")
                 return self.send_json(500, {"error": "internal"})
         if other_method:
             return self.send_json(405, {"error": "method_not_allowed"})
@@ -844,7 +843,7 @@ class Server(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
         """One line instead of socketserver's traceback dump (client hung up mid-response etc.)."""
         exc = sys.exc_info()[1]
-        log(f"connection from {client_address[0]} failed: {type(exc).__name__ if exc else 'unknown'}")
+        log(f"connection from {client_address[0]} failed: {jc.format_exc_frames(exc)}")
 
 
 # ---- the tick ---------------------------------------------------------------------------------

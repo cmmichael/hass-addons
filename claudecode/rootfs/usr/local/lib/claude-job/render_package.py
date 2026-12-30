@@ -31,12 +31,10 @@ import json
 import os
 import pathlib
 import re
-import socket
 import subprocess
 import sys
 
-_DEFAULT_LIB = str(pathlib.Path(__file__).resolve().parent)
-_LIB = _DEFAULT_LIB if os.path.exists("/etc/claudecode-addon-version") else (os.environ.get("CLAUDE_JOB_LIB_DIR") or _DEFAULT_LIB)
+_LIB = os.environ.get("CLAUDE_JOB_LIB_DIR") or str(pathlib.Path(__file__).resolve().parent)
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 import jobcommon as jc  # noqa: E402

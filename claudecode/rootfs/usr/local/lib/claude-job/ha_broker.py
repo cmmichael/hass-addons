@@ -15,7 +15,7 @@ JSON `{"template": str[, "variables": {..}]}`; when hass-mcp is importable (prod
 template must be EXACTLY one of hass-mcp's fixed templates (`app.areas._AREA_TEMPLATE`) -- that
 exact allow-list is the real control, since no granted tool lets a job author a template. When
 hass-mcp is absent the broker fails closed (allows no templates); `CLAUDE_JOB_BROKER_TEMPLATE_ALLOWLIST=off`
-is a test-only seam (disabled in the shipped image) that enables the TEMPLATE_DENY_RE heuristic.
+is a test-only seam that enables the TEMPLATE_DENY_RE heuristic.
 
 Threat model (the caller is the adversary):
   * the client is a possibly prompt-injected job holding the nonce; it will try any path,
@@ -69,8 +69,6 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-_IN_IMAGE = os.path.exists("/etc/claudecode-addon-version")
-
 READ_TIMEOUT_S = _env_int("CLAUDE_JOB_BROKER_READ_TIMEOUT_S", 30)      # socket connect/read timeout
 CHECK_TIMEOUT_S = _env_int("CLAUDE_JOB_BROKER_CHECK_TIMEOUT_S", 300)   # POST /core/check only
 MAX_BYTES = _env_int("CLAUDE_JOB_BROKER_MAX_BYTES", 4 * 1024 * 1024)   # response cap
@@ -80,7 +78,7 @@ MIN_NONCE_LEN = 32
 CLIENT_SOCKET_TIMEOUT_S = 20                                           # idle client connections
 LOG_PATH_MAX = 200                                                     # denial log lines truncate the path
 HEADER_VALUE_OK = re.compile(r"\A[\x20-\x7e]{1,256}\Z")                 # forwarded header values
-SUPERVISOR_URL = ("http://supervisor" if _IN_IMAGE else (os.environ.get("CLAUDE_JOB_SUPERVISOR_URL") or "http://supervisor")).rstrip("/")
+SUPERVISOR_URL = (os.environ.get("CLAUDE_JOB_SUPERVISOR_URL") or "http://supervisor").rstrip("/")
 
 FORWARD_REQUEST_HEADERS = ("Accept", "Content-Type", "Range")   # client -> upstream, nothing else
 PASS_RESPONSE_HEADERS = ("Content-Type", "Content-Range")       # upstream -> client (+Content-Length)
@@ -139,19 +137,18 @@ TEMPLATE_DENY_RE = re.compile(
 def load_template_allowlist():
     """-> (frozenset_or_None, note). Production: hass-mcp's fixed templates (empty set = allow none).
     None = deny-regex heuristic only, reachable solely through the explicit env seam (tests)."""
-    if not _IN_IMAGE:
-        if (os.environ.get("CLAUDE_JOB_BROKER_TEMPLATE_ALLOWLIST") or "").lower() == "off":
-            return None, "template allow-list disabled by env; using the deny-regex heuristic"
-        path = os.environ.get("CLAUDE_JOB_BROKER_TEMPLATE_ALLOWLIST_FILE")
-        if path:
-            try:
-                with open(path, encoding="utf-8") as f:
-                    items = json.load(f)
-                if not isinstance(items, list) or not all(isinstance(t, str) for t in items):
-                    raise ValueError("not a JSON list of strings")
-                return frozenset(items), None
-            except (OSError, ValueError) as e:
-                return frozenset(), f"template allow-list file unusable ({type(e).__name__}); allowing no templates"
+    if (os.environ.get("CLAUDE_JOB_BROKER_TEMPLATE_ALLOWLIST") or "").lower() == "off":
+        return None, "template allow-list disabled by env; using the deny-regex heuristic"
+    path = os.environ.get("CLAUDE_JOB_BROKER_TEMPLATE_ALLOWLIST_FILE")
+    if path:
+        try:
+            with open(path, encoding="utf-8") as f:
+                items = json.load(f)
+            if not isinstance(items, list) or not all(isinstance(t, str) for t in items):
+                raise ValueError("not a JSON list of strings")
+            return frozenset(items), None
+        except (OSError, ValueError) as e:
+            return frozenset(), f"template allow-list file unusable ({type(e).__name__}); allowing no templates"
     try:
         from app.areas import _AREA_TEMPLATE       # hass-mcp, pip-installed in the image
     except Exception:                               # ImportError, or its config module objecting

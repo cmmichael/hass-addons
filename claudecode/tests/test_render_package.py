@@ -123,8 +123,8 @@ class RenderPackageTest(unittest.TestCase):
         self.assertEqual(sorted(doc), ["automation", "rest", "rest_command", "template"])
         self.assertEqual(sorted(doc["rest_command"]), ["claude_job_republish", "claude_job_run", "claude_job_set_enabled"])
         base = f"http://{FAKE_HOST}:7682"
-        self.assertEqual(doc["rest_command"]["claude_job_run"]["url"], base + "/jobs/{{ job | urlencode }}/run")
-        self.assertTrue(doc["rest_command"]["claude_job_set_enabled"]["url"].startswith(base + "/jobs/{{ job | urlencode }}/"))
+        self.assertEqual(doc["rest_command"]["claude_job_run"]["url"], base + "/jobs/{{ job | urlencode | replace('/', '%2F') }}/run")
+        self.assertTrue(doc["rest_command"]["claude_job_set_enabled"]["url"].startswith(base + "/jobs/{{ job | urlencode | replace('/', '%2F') }}/"))
         self.assertEqual(doc["rest_command"]["claude_job_republish"]["url"], base + "/republish")
         for name, rc in doc["rest_command"].items():
             self.assertEqual(rc["method"], "post", name)

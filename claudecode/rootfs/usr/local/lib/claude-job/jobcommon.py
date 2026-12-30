@@ -28,6 +28,7 @@ Where to go to change things:
 import datetime as _dt
 import errno
 import fcntl
+import html
 import itertools
 import http.client
 import json
@@ -40,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -51,22 +53,7 @@ except ImportError:  # pragma: no cover
 
 
 # ---- environment helpers ------------------------------------------------------------------
-# In the shipped add-on image, `/etc/claudecode-addon-version` is baked in at build time.
-# Test-only override seams (URLs, binary paths, lib dir) are ignored there so an untrusted
-# environment cannot redirect tokens or swap executables.
-_TEST_SEAM_BLOCKED_IN_IMAGE = frozenset((
-    "LIB_DIR", "SUPERVISOR_URL", "USAGE_URL",
-    "CLAUDE_BIN", "TIMEOUT_BIN", "RUNNER_BIN", "NOTIFY_BIN",
-))
-
-
-def in_production_image() -> bool:
-    return os.path.exists("/etc/claudecode-addon-version")
-
-
 def _env(name: str, default):
-    if name in _TEST_SEAM_BLOCKED_IN_IMAGE and in_production_image():
-        return default
     v = os.environ.get("CLAUDE_JOB_" + name)
     return default if v is None or v == "" else v
 
@@ -333,9 +320,11 @@ def atomic_write_text(path: str, text: str, mode: int = 0o644) -> None:
     os.makedirs(parent, exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}.{next(_tmp_counter)}.{secrets.token_hex(4)}"
     fd = None
+    created = False
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(tmp, flags, mode)
+        created = True
         os.fchmod(fd, mode)
         data = text.encode("utf-8")
         while data:
@@ -351,10 +340,11 @@ def atomic_write_text(path: str, text: str, mode: int = 0o644) -> None:
                 os.close(fd)
             except OSError:
                 pass
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        if created:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         raise
 
 
@@ -511,14 +501,12 @@ def reconcile_job_credentials(restore_link: bool = True) -> bool:
         if job_copy_wins:
             fd = os.open(link, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             try:
-                with os.fdopen(fd, "r", encoding="utf-8") as f:
-                    text = f.read()
+                f = os.fdopen(fd, "r", encoding="utf-8")
             except BaseException:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+                os.close(fd)
                 raise
+            with f:
+                text = f.read()
             parsed = json.loads(text)
             if not isinstance(parsed, dict):
                 raise ValueError("credentials file is not a JSON object")
@@ -732,35 +720,36 @@ _PATH_SAFE = "/?&=:;,._-~%+@!$'()*[]"     # RFC 3986 reserved+unreserved; space/
 _ENTITY_ID_RE = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+")
 _SLUG_RE = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")
 _MONTH_RE = re.compile(r"\d{4}-\d{2}")
-_HTML_MEDIA_TAG_RE = re.compile(
-    r"<(/?\s*(?:img|picture|source|audio|video|iframe|object|embed|svg|link|input|body|style|meta|base|form|script)(?=[\s/>]|$))",
-    re.IGNORECASE,
-)
+_RAW_HTML_TAG_RE = re.compile(r"<(?!br\s*/?>)(?=[/!?A-Za-z])", re.IGNORECASE)
+_FENCE_LANG_RE = re.compile(r"(`{3,}|~{3,})([ \t]*)([^\s\ufeff]+)")
+_MD_PUNCT_ESC_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
+
+
+def format_exc_frames(exc: BaseException | None) -> str:
+    """Return exception class and file:line:function frames without exception message text."""
+    if exc is None:
+        return "unknown"
+    frames = traceback.extract_tb(exc.__traceback__)
+    locs = " -> ".join(f"{f.filename}:{f.lineno} in {f.name}" for f in frames)
+    return f"{type(exc).__name__} ({locs})" if locs else type(exc).__name__
+
+
+def _neutralize_fence_lang(m: re.Match) -> str:
+    lang = html.unescape(_MD_PUNCT_ESC_RE.sub(r"\1", m.group(3)))
+    if lang.lower() == "mermaid":
+        return f"{m.group(1)}{m.group(2)}text"
+    return m.group(0)
 
 
 def sanitize_markdown_media(text: str) -> str:
-    """Neutralize Markdown images (`![...`) and raw HTML media/subresource tags outside fenced code
-    blocks so model-authored headline/detail cannot trigger passive exfiltration when rendered in
-    Home Assistant's ha-markdown cards or persistent notifications (H-6)."""
+    """Neutralize Markdown images, raw HTML tags, and mermaid fences everywhere (including
+    inside code fences, avoiding CommonMark fence-parser drift) so model-authored text cannot
+    trigger passive remote fetches in Home Assistant's ha-markdown (H-6)."""
     if not text:
         return text
-    out, fence = [], None
-    for line in str(text).splitlines(keepends=True):
-        stripped = line.lstrip()
-        if fence is None:
-            m = re.match(r"(`{3,}|~{3,})", stripped)
-            if m:
-                fence = m.group(1)[0] * len(m.group(1))
-                out.append(line)
-                continue
-            line = line.replace("![", r"\![")
-            line = _HTML_MEDIA_TAG_RE.sub(r"&lt;\1", line)
-            out.append(line)
-        else:
-            if stripped.startswith(fence) and stripped.strip() == fence[0] * len(stripped.strip()):
-                fence = None
-            out.append(line)
-    return "".join(out)
+    s = str(text).replace("![", "&#33;[")
+    s = _RAW_HTML_TAG_RE.sub("&lt;", s)
+    return _FENCE_LANG_RE.sub(_neutralize_fence_lang, s)
 
 
 def ha_request(method: str, path: str, body=None, timeout: float = 5, token: str | None = None,
@@ -1175,7 +1164,7 @@ def job_summary(name: str, job, state: dict | None, now: _dt.datetime | None = N
         "kind": getattr(job, "kind", None) or "job",
         "description": description,
         "status": st.get("status") or "never_run",
-        "headline": (result or {}).get("headline") if result else None,
+        "headline": sanitize_markdown_media(result.get("headline")) if result and result.get("headline") is not None else None,
         "last_run": last_run,
         "enabled": enabled,
         "enabled_frontmatter": enabled_fm,

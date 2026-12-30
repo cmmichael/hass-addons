@@ -33,8 +33,7 @@ import os
 import sys
 import pathlib
 
-_DEFAULT_LIB = str(pathlib.Path(__file__).resolve().parent.parent / "lib" / "claude-job")
-_LIB = _DEFAULT_LIB if os.path.exists("/etc/claudecode-addon-version") else (os.environ.get("CLAUDE_JOB_LIB_DIR") or _DEFAULT_LIB)
+_LIB = os.environ.get("CLAUDE_JOB_LIB_DIR") or str(pathlib.Path(__file__).resolve().parent.parent / "lib" / "claude-job")
 sys.path.insert(0, _LIB)
 import jobcommon as jc, jobdef  # noqa: E402
 

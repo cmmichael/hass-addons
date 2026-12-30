@@ -24,8 +24,8 @@
 rest_command:
   claude_job_run:
     # data: {job: <name>, input: {...}?}  →  POST /jobs/<name>/run  (202 accepted, or 200 {"accepted": false, "reason": ...})
-    # urlencode keeps valid [a-z0-9_-] slugs untouched while percent-encoding /, ?, # so callers cannot confuse routes.
-    url: "http://__CLAUDECODE_HOST__:__CLAUDECODE_PORT__/jobs/{{ job | urlencode }}/run"
+    # urlencode keeps valid [a-z0-9_-] slugs untouched and percent-encodes ? and #; replace('/', '%2F') also encodes slashes.
+    url: "http://__CLAUDECODE_HOST__:__CLAUDECODE_PORT__/jobs/{{ job | urlencode | replace('/', '%2F') }}/run"
     method: post
     content_type: "application/json"
     headers:
@@ -36,7 +36,7 @@ rest_command:
 
   claude_job_set_enabled:
     # data: {job: <name>, enabled: true|false}  →  POST /jobs/<name>/enable|disable  (the hard kill switch)
-    url: "http://__CLAUDECODE_HOST__:__CLAUDECODE_PORT__/jobs/{{ job | urlencode }}/{{ 'enable' if (enabled | default(true) | bool(true)) else 'disable' }}"
+    url: "http://__CLAUDECODE_HOST__:__CLAUDECODE_PORT__/jobs/{{ job | urlencode | replace('/', '%2F') }}/{{ 'enable' if (enabled | default(true) | bool(true)) else 'disable' }}"
     method: post
     content_type: "application/json"
     headers:
