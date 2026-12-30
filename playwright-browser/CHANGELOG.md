@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.11-con.5] - 2026-12-28
+
+### Security
+- Base image: bump `mcr.microsoft.com/playwright` from `v1.64.1-noble` to
+  `v1.66.1-noble` (pinned by multi-arch digest), updating Chromium to `161.0.8219.4`
+  and remediating `CVE-2026-118306` (C-2).
+- Run Chromium as the unprivileged `pwuser` user with a `0700` user-data directory
+  and stripped `SUPERVISOR_TOKEN`/`HASSIO_TOKEN` environment variables (C-2).
+- CDP proxy lockdown: remove `--remote-allow-origins=*`, bind Chromium explicitly to
+  `--remote-debugging-address=127.0.0.1`, reject requests with a non-empty `Origin`
+  header (`403`) in nginx, and enforce a `Host` allowlist (`localhost`, `127.0.0.1`,
+  container hostname, `<hostname>.local.hass.io`, container IPs) with a `403`
+  `default_server` block (H-2).
+- Disable nginx `access_log` so CDP target UUIDs and URL query strings are not
+  logged, and validate `cdp_port` (`1..65535`, `!= 9223`) before rendering
+  `nginx.conf` (L-11).
+- Document that CDP is unauthenticated and `9222/tcp` should not be published on
+  untrusted networks (H-2).
+
 ## [0.1.11-con.4] - 2026-11-02
 
 ### Changed
