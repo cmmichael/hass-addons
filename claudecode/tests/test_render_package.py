@@ -123,8 +123,8 @@ class RenderPackageTest(unittest.TestCase):
         self.assertEqual(sorted(doc), ["automation", "rest", "rest_command", "template"])
         self.assertEqual(sorted(doc["rest_command"]), ["claude_job_republish", "claude_job_run", "claude_job_set_enabled"])
         base = f"http://{FAKE_HOST}:7682"
-        self.assertEqual(doc["rest_command"]["claude_job_run"]["url"], base + "/jobs/{{ job }}/run")
-        self.assertTrue(doc["rest_command"]["claude_job_set_enabled"]["url"].startswith(base + "/jobs/{{ job }}/"))
+        self.assertEqual(doc["rest_command"]["claude_job_run"]["url"], base + "/jobs/{{ job | urlencode | replace('/', '%2F') }}/run")
+        self.assertTrue(doc["rest_command"]["claude_job_set_enabled"]["url"].startswith(base + "/jobs/{{ job | urlencode | replace('/', '%2F') }}/"))
         self.assertEqual(doc["rest_command"]["claude_job_republish"]["url"], base + "/republish")
         for name, rc in doc["rest_command"].items():
             self.assertEqual(rc["method"], "post", name)
@@ -277,16 +277,13 @@ class RenderPackageTest(unittest.TestCase):
         self.assertFalse(self.pkg.exists())
         self.assertFalse(self.bp.exists())
 
-    def test_supervisor_down_falls_back_to_container_hostname(self):
-        import socket
+    def test_supervisor_down_fails_closed(self):
+        # M-6: under host_uts: true, socket.gethostname() is the HA host's name, not the add-on's;
+        # never overwrite claudecode_jobs.yaml with a guessed hostname when Supervisor is unreachable.
         self.sup.route("GET", "/addons/self/info", (500, {"result": "error"}))
-        expected = socket.gethostname().split(".")[0].lower()
-        valid = re.match(r"^[a-z0-9][a-z0-9-]{0,62}$", expected) is not None
-        out, err = self.render(expect_rc=0 if valid else 2)
-        if valid:
-            self.assertEqual(ha_yaml_load(self.pkg.read_text())["rest"][0]["resource"], f"http://{expected}:7682/jobs")
-        else:
-            self.assertFalse(self.pkg.exists())
+        _, err = self.render(expect_rc=2)
+        self.assertIn("HTTP 500", err)
+        self.assertFalse(self.pkg.exists())
 
     # -- refusals: rc 2, nothing written --------------------------------------------------------
     def test_missing_token_exits_2_and_writes_nothing(self):
@@ -594,14 +591,12 @@ class RenderPackageTest(unittest.TestCase):
         self.assertTrue(self.pkg.exists(), "package still written (rc 1 = partial)")
 
     def test_hostname_message_when_supervisor_answers_without_hostname(self):
-        """L7: a 200 without data.hostname is reported as such, not as 'did not answer'."""
-        import socket
+        """L7 + M-6: a 200 without data.hostname is reported as such and fails closed (rc 2)."""
         self.sup.route("GET", "/addons/self/info", (200, {"result": "ok", "data": {"version": "1"}}))
-        expected = socket.gethostname().split(".")[0].lower()
-        valid = re.match(r"^[a-z0-9][a-z0-9-]{0,62}$", expected) is not None
-        out, _ = self.render(expect_rc=0 if valid else 2)
-        self.assertIn("no data.hostname", out)
-        self.assertNotIn("HTTP 200", out)
+        _, err = self.render(expect_rc=2)
+        self.assertIn("no data.hostname", err)
+        self.assertNotIn("HTTP 200", err)
+        self.assertFalse(self.pkg.exists())
 
 
 class LovelaceExampleTest(unittest.TestCase):

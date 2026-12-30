@@ -36,12 +36,17 @@ import jobcommon as jc, jobdef
 
 import argparse
 import hashlib
+import http.client
 import json
+import re
 import time
-import traceback
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+
+_WEBHOOK_OPENER = urllib.request.build_opener(jc.NoRedirect())
+_MOBILE_SVC_RE = re.compile(r"mobile_app_[a-z0-9_]+")
+_COMPANION_COMMANDS = frozenset(("clear_notification", "request_location_update", "remove_channel", "TTS"))
 
 # ---- constants ---------------------------------------------------------------------------------
 COMPONENT = "claude-job-notify"
@@ -174,12 +179,21 @@ def critical_title(title: str) -> str:
 
 
 def persistent_payload(slug: str, title: str, headline: str, res: dict) -> dict:
-    parts = [f"**{headline}**"]
-    detail = str(res.get("detail") or "")[:DETAIL_CAP]
+    safe_headline = jc.sanitize_markdown_media(headline)
+    parts = [f"**{safe_headline}**"]
+    detail = jc.sanitize_markdown_media(str(res.get("detail") or "")[:DETAIL_CAP])
     if detail:
         parts.append(detail)
     parts.append(f"_run {res.get('run_id') or '?'} · {local_time(res.get('ended_at'))} · ${as_float(res.get('cost_usd')):.2f}_")
     return {"notification_id": f"claude_job_{slug}", "title": title, "message": "\n\n".join(parts)}
+
+
+def _safe_mobile_message(message: str) -> str:
+    """Prevent model-authored text from triggering HA Companion App special notification commands (L-8)."""
+    trimmed = str(message or "").strip()
+    if trimmed in _COMPANION_COMMANDS or trimmed.startswith("command_"):
+        return "Job: " + str(message)
+    return str(message)
 
 
 def mobile_payload(slug: str, title: str, message: str, cfg, critical: bool) -> dict:
@@ -193,7 +207,7 @@ def mobile_payload(slug: str, title: str, message: str, cfg, critical: bool) -> 
         data["priority"] = "high"
         data["channel"] = cfg.android_critical_channel
         data["importance"] = "high"
-    return {"title": title, "message": truncate(message, MOBILE_MESSAGE_CAP), "data": data}
+    return {"title": title, "message": truncate(_safe_mobile_message(message), MOBILE_MESSAGE_CAP), "data": data}
 
 
 def push_payload(title: str, message: str) -> dict:
@@ -392,19 +406,20 @@ def post_webhook(cfg, payload: dict, deadline: Deadline) -> tuple:
 
 
 def webhook_once(url: str, data: bytes, headers: dict, timeout: float) -> tuple:
-    """(error|None, retryable)."""
+    """(error|None, retryable). Never echo exception text (could contain secret URLs or headers)."""
     try:
         req = urllib.request.Request(url, data=data, method="POST", headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _WEBHOOK_OPENER.open(req, timeout=timeout) as resp:
             resp.read(65536)
             return None, False
     except urllib.error.HTTPError as e:
         return f"HTTP {e.code}", e.code >= 500
-    except (urllib.error.URLError, OSError) as e:          # includes socket timeouts
-        reason = getattr(e, "reason", None) or e
-        return f"{type(e).__name__}: {reason}"[:120], True
-    except ValueError as e:                                # malformed URL: hopeless, do not retry
-        return f"ValueError: {e}"[:120], False
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:   # includes socket timeouts
+        reason = getattr(e, "reason", None)
+        inner = type(reason).__name__ if isinstance(reason, BaseException) else type(e).__name__
+        return inner, True
+    except (ValueError, UnicodeError) as e:                                  # malformed URL/header: do not retry
+        return type(e).__name__, False
 
 
 def send(p: Plan, cfg, deadline: Deadline) -> tuple:
@@ -498,8 +513,9 @@ def build_output(p: Plan, sent: list, errors: list, persistent_active, hint_show
 
 def internal_error_output(exc: Exception) -> dict:
     """The one JSON line when planning/sending blew up: no `last_notified` key, so the runner keeps the old one."""
-    return {"notify_status": f"error:internal:{type(exc).__name__}", "mode": "none", "sent": [], "fallbacks": [],
-            "errors": [{"channel": "internal", "error": truncate(str(exc) or type(exc).__name__, 200)}]}
+    name = type(exc).__name__
+    return {"notify_status": f"error:internal:{name}", "mode": "none", "sent": [], "fallbacks": [],
+            "errors": [{"channel": "internal", "error": name}]}
 
 
 # ---- inputs ------------------------------------------------------------------------------------
@@ -554,7 +570,7 @@ def discover_services(deadline: Deadline) -> tuple:
                 names = [str(k) for k in svcs]
             elif isinstance(svcs, list):                 # defensive: list of names or {"service"|"name": …}
                 names = [str(s.get("service") or s.get("name")) if isinstance(s, dict) else str(s) for s in svcs]
-    return Services(sorted(n for n in names if n.startswith("mobile_app_")), "notify" in names), None
+    return Services(sorted(n for n in names if _MOBILE_SVC_RE.fullmatch(n)), "notify" in names), None
 
 
 # ---- main --------------------------------------------------------------------------------------
@@ -589,7 +605,7 @@ def main(argv=None) -> int:
     try:
         out = notify(args.name, state, args.dry_run, deadline)
     except Exception as exc:  # noqa: BLE001 - the runner needs one JSON line, not a traceback
-        log("internal error:\n" + traceback.format_exc().rstrip())
+        log(f"internal error: {jc.format_exc_frames(exc)}")
         out = internal_error_output(exc)
     sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
     sys.stdout.flush()

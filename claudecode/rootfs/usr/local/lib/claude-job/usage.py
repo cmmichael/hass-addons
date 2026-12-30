@@ -245,10 +245,13 @@ EMPTY = {
 
 
 # ---- the HTTP call ---------------------------------------------------------------------------------
+_OPENER = urllib.request.build_opener(jc.NoRedirect())
+
+
 def fetch(token: str, timeout: float | None = None):
     """One GET. `(status, body_bytes)`; status None on transport trouble with the error's class
     name in the body (never the exception text: it could echo the URL or headers). Environment
-    proxies are honored, as the CLI honors them."""
+    proxies are honored, as the CLI honors them; redirects are never followed (M-1)."""
     hdrs = {
         "Authorization": "Bearer " + token,
         "anthropic-beta": "oauth-2025-04-20",
@@ -257,7 +260,7 @@ def fetch(token: str, timeout: float | None = None):
     }
     req = urllib.request.Request(jc.USAGE_URL, method="GET", headers=hdrs)
     try:
-        with urllib.request.urlopen(req, timeout=jc.USAGE_TIMEOUT_S if timeout is None else timeout) as resp:
+        with _OPENER.open(req, timeout=jc.USAGE_TIMEOUT_S if timeout is None else timeout) as resp:
             return resp.status, resp.read(MAX_BODY_BYTES + 1)
     except urllib.error.HTTPError as e:
         try:

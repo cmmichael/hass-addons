@@ -28,6 +28,7 @@ Where to go to change things:
 import datetime as _dt
 import errno
 import fcntl
+import html
 import itertools
 import http.client
 import json
@@ -40,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -316,10 +318,13 @@ def atomic_write_text(path: str, text: str, mode: int = 0o644) -> None:
     path = str(path)
     parent = os.path.dirname(path) or "."
     os.makedirs(parent, exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}.{next(_tmp_counter)}"
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}.{next(_tmp_counter)}.{secrets.token_hex(4)}"
     fd = None
+    created = False
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        fd = os.open(tmp, flags, mode)
+        created = True
         os.fchmod(fd, mode)
         data = text.encode("utf-8")
         while data:
@@ -335,10 +340,11 @@ def atomic_write_text(path: str, text: str, mode: int = 0o644) -> None:
                 os.close(fd)
             except OSError:
                 pass
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        if created:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         raise
 
 
@@ -493,8 +499,17 @@ def reconcile_job_credentials(restore_link: bool = True) -> bool:
         job_copy_wins = not os.path.isfile(CREDENTIALS_FILE) \
             or _credentials_recency(link) > _credentials_recency(CREDENTIALS_FILE)
         if job_copy_wins:
-            with open(link, encoding="utf-8") as f:
+            fd = os.open(link, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                f = os.fdopen(fd, "r", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with f:
                 text = f.read()
+            parsed = json.loads(text)
+            if not isinstance(parsed, dict):
+                raise ValueError("credentials file is not a JSON object")
             atomic_write_text(CREDENTIALS_FILE, text, 0o600)
             log("claude-job", "credentials refreshed inside a job; written back to the shared store")
         elif restore_link:
@@ -503,8 +518,8 @@ def reconcile_job_credentials(restore_link: bool = True) -> bool:
             os.unlink(link)
             os.symlink(CREDENTIALS_FILE, link)
         return job_copy_wins
-    except OSError as e:
-        log("claude-job", f"could not write refreshed credentials back: {e}")
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        log("claude-job", f"could not write refreshed credentials back: {type(e).__name__}")
         return False
 
 
@@ -691,9 +706,50 @@ def built_cli_version() -> str | None:
 
 
 # ---- Home Assistant HTTP (via the Supervisor proxy) ------------------------------------------
-# Supervisor and loopback calls must never be routed through an HTTP(S)_PROXY from the environment.
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# Supervisor and loopback calls must never be routed through an HTTP(S)_PROXY from the environment,
+# and must never follow redirects (urllib's default HTTPRedirectHandler forwards Authorization).
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse 3xx redirects so Authorization and custom headers can never travel to another origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 _PATH_SAFE = "/?&=:;,._-~%+@!$'()*[]"     # RFC 3986 reserved+unreserved; space/CR/LF/non-ASCII get %-encoded
+_ENTITY_ID_RE = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+")
+_SLUG_RE = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")
+_MONTH_RE = re.compile(r"\d{4}-\d{2}")
+_RAW_HTML_TAG_RE = re.compile(r"<(?!br\s*/?>)(?=[/!?A-Za-z])", re.IGNORECASE)
+_FENCE_LANG_RE = re.compile(r"(`{3,}|~{3,})([ \t]*)([^\s\ufeff]+)")
+_MD_PUNCT_ESC_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
+
+
+def format_exc_frames(exc: BaseException | None) -> str:
+    """Return exception class and file:line:function frames without exception message text."""
+    if exc is None:
+        return "unknown"
+    frames = traceback.extract_tb(exc.__traceback__)
+    locs = " -> ".join(f"{f.filename}:{f.lineno} in {f.name}" for f in frames)
+    return f"{type(exc).__name__} ({locs})" if locs else type(exc).__name__
+
+
+def _neutralize_fence_lang(m: re.Match) -> str:
+    lang = html.unescape(_MD_PUNCT_ESC_RE.sub(r"\1", m.group(3)))
+    if lang.lower() == "mermaid":
+        return f"{m.group(1)}{m.group(2)}text"
+    return m.group(0)
+
+
+def sanitize_markdown_media(text: str) -> str:
+    """Neutralize Markdown images, raw HTML tags, and mermaid fences everywhere (including
+    inside code fences, avoiding CommonMark fence-parser drift) so model-authored text cannot
+    trigger passive remote fetches in Home Assistant's ha-markdown (H-6)."""
+    if not text:
+        return text
+    s = str(text).replace("![", "&#33;[")
+    s = _RAW_HTML_TAG_RE.sub("&lt;", s)
+    return _FENCE_LANG_RE.sub(_neutralize_fence_lang, s)
 
 
 def ha_request(method: str, path: str, body=None, timeout: float = 5, token: str | None = None,
@@ -743,6 +799,8 @@ def ha_json(method: str, path: str, body=None, timeout: float = 5, **kw):
 
 def ha_post_state(entity_id: str, state, attrs: dict, timeout: float = 5):
     """POST /core/api/states/<entity_id>; `(ok, http_status|None)` where ok = 200/201."""
+    if not isinstance(entity_id, str) or not _ENTITY_ID_RE.fullmatch(entity_id):
+        return False, None
     status, _ = ha_request("POST", f"/core/api/states/{entity_id}",
                            {"state": str(state), "attributes": attrs}, timeout=timeout)
     return status in (200, 201), status
@@ -768,7 +826,10 @@ def entity_payload(state: dict):
     file dict (2b). `running` gets the minimal attribute set (§4.3 step 8); every other
     status the terminal set (§4.10). Never publishes input, action selections, denials."""
     job = str(state.get("job") or "")
-    slg = str(state.get("slug") or slug(job))
+    raw_slug = str(state.get("slug") or slug(job))
+    slg = raw_slug if (_SLUG_RE.fullmatch(raw_slug) and len(raw_slug) <= 48) else slug(job)
+    if not _SLUG_RE.fullmatch(slg) or len(slg) > 48:
+        raise ValueError(f"invalid job slug: {raw_slug!r}")
     status = str(state.get("status") or "error")
     description = state.get("description") or ""
     friendly = description or job
@@ -789,13 +850,13 @@ def entity_payload(state: dict):
             "icon": ICONS["running"],
         }
         return f"sensor.claude_job_{slg}", "running", attrs
-    detail, truncated = truncate_detail(result.get("detail") or "")
+    detail, truncated = truncate_detail(sanitize_markdown_media(result.get("detail") or ""))
     notify = state.get("notify") if isinstance(state.get("notify"), dict) else {}
     metrics = result.get("metrics") if isinstance(result.get("metrics"), dict) else {}
     attrs = {
         "job": job,
         "description": description,
-        "headline": result.get("headline") or "",
+        "headline": sanitize_markdown_media(result.get("headline") or ""),
         "detail": detail,
         "detail_truncated": truncated,
         "last_run": result.get("ended_at"),
@@ -897,7 +958,11 @@ def _archive_cost_month(obj: dict) -> None:
     """Write logs/cost-<month>.json. If an archive for that month already exists (it should
     not), merge additively — every cost_add amount lives in exactly one object, so summing
     keeps the grand total honest and never discards the larger archive."""
-    path = f"{LOGS_DIR}/cost-{obj['month']}.json"
+    month = str(obj.get("month") or "")
+    if not _MONTH_RE.fullmatch(month):
+        log("claude-job", f"refusing to archive cost month with invalid key: {month!r}")
+        return
+    path = f"{LOGS_DIR}/cost-{month}.json"
     prev = read_json(path, None)
     if isinstance(prev, dict) and prev.get("month") == obj.get("month"):
         merged_by_job = dict(prev.get("by_job") or {})
@@ -979,7 +1044,7 @@ def cost_add(job: str, usd: float, tz: str | None, *, count_run: bool = True,
 
 # ---- kill switch (§4.10) ----------------------------------------------------------------------
 def _check_name(name: str) -> str:
-    if not isinstance(name, str) or not _NAME_RE.match(name) or len(name) > 48:
+    if not isinstance(name, str) or not _NAME_RE.fullmatch(name) or len(name) > 48:
         raise ValueError(f"invalid job name: {name!r}")
     return name
 
@@ -1099,7 +1164,7 @@ def job_summary(name: str, job, state: dict | None, now: _dt.datetime | None = N
         "kind": getattr(job, "kind", None) or "job",
         "description": description,
         "status": st.get("status") or "never_run",
-        "headline": (result or {}).get("headline") if result else None,
+        "headline": sanitize_markdown_media(result.get("headline")) if result and result.get("headline") is not None else None,
         "last_run": last_run,
         "enabled": enabled,
         "enabled_frontmatter": enabled_fm,
@@ -1115,11 +1180,14 @@ def job_summary(name: str, job, state: dict | None, now: _dt.datetime | None = N
 
 
 # ---- endpoint token (§4.9) --------------------------------------------------------------------
+TOKEN_RE = re.compile(r"[0-9a-f]{%d}" % TOKEN_HEX_CHARS)
+
+
 def read_token() -> str | None:
-    """The endpoint bearer token, or None when the file is missing/empty."""
+    """The endpoint bearer token (64 lowercase hex chars), or None when missing/empty/malformed."""
     txt = read_text(TOKEN_FILE)
     tok = (txt or "").strip()
-    return tok or None
+    return tok if TOKEN_RE.fullmatch(tok) else None
 
 
 def write_token(token: str | None = None) -> str:

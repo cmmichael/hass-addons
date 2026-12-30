@@ -14,8 +14,8 @@ residual, design §4.5 / §8 risk 5). Its REQUEST is pre-checked (CONTRACTS A32)
 JSON `{"template": str[, "variables": {..}]}`; when hass-mcp is importable (production image) the
 template must be EXACTLY one of hass-mcp's fixed templates (`app.areas._AREA_TEMPLATE`) -- that
 exact allow-list is the real control, since no granted tool lets a job author a template. When
-hass-mcp is absent the broker falls back to TEMPLATE_DENY_RE over the decoded template+variables,
-which is a HEURISTIC only (Jinja string tricks bypass it) and says so on stderr at startup.
+hass-mcp is absent the broker fails closed (allows no templates); `CLAUDE_JOB_BROKER_TEMPLATE_ALLOWLIST=off`
+is a test-only seam that enables the TEMPLATE_DENY_RE heuristic.
 
 Threat model (the caller is the adversary):
   * the client is a possibly prompt-injected job holding the nonce; it will try any path,
@@ -77,7 +77,7 @@ CHUNK = 64 * 1024
 MIN_NONCE_LEN = 32
 CLIENT_SOCKET_TIMEOUT_S = 20                                           # idle client connections
 LOG_PATH_MAX = 200                                                     # denial log lines truncate the path
-HEADER_VALUE_OK = re.compile(r"^[\x20-\x7e]{1,256}$")                   # forwarded header values
+HEADER_VALUE_OK = re.compile(r"\A[\x20-\x7e]{1,256}\Z")                 # forwarded header values
 SUPERVISOR_URL = (os.environ.get("CLAUDE_JOB_SUPERVISOR_URL") or "http://supervisor").rstrip("/")
 
 FORWARD_REQUEST_HEADERS = ("Accept", "Content-Type", "Range")   # client -> upstream, nothing else
@@ -98,7 +98,7 @@ MSG_TEMPLATE_NOT_ALLOWED = {"message": "template not in the hass-mcp allow-list"
 MSG_CHECK_BUSY = {"message": "check already running"}
 
 # Whole request-target must be printable ASCII (no spaces/controls -> no header smuggling).
-TARGET_OK = re.compile(r"^[\x21-\x7e]+$")
+TARGET_OK = re.compile(r"\A[\x21-\x7e]+\Z")
 # Refused anywhere in the *path* before route matching. `%` is refused outright except the two
 # escapes a timestamp segment may legitimately carry (%3A ':' and %2B '+'); neither decodes to
 # anything path-structural, so this matcher and aiohttp upstream agree on segment boundaries.
@@ -113,14 +113,25 @@ ADDON_INFO_KEEP = frozenset((
     "changelog",
 ))
 
-STATE_ATTR_DROP = frozenset(("access_token", "entity_picture", "token", "still_image_url", "stream_source"))
-STATE_ATTR_DROP_RE = re.compile(r"token|password|passwd|secret|api[_-]?key|credential", re.IGNORECASE)
+STATE_ATTR_DROP = frozenset((
+    "access_token", "entity_picture", "token", "still_image_url", "stream_source",
+    "rtsp_url", "video_url", "stream_url", "rtsp_stream",
+    "cookie", "authorization", "private_key", "webhook_id",
+))
+STATE_ATTR_DROP_RE = re.compile(
+    r"token|password|passwd|secret|api[_-]?key|credential|rtsp_url|video_url|stream_url|rtsp_stream|cookie|authorization|private_key|webhook_id",
+    re.IGNORECASE,
+)
+_URL_USERINFO_RE = re.compile(r"([a-z][a-z0-9+.-]*://)[^/@\s]+@", re.IGNORECASE)
+_URL_TOKEN_PARAM_RE = re.compile(r"([?&](?:access_)?token=)[^&\s]+", re.IGNORECASE)
 
 
 # A32: request-side control for the one unscrubbed read route (POST /core/api/template).
 TEMPLATE_DENY_RE = re.compile(
-    r"access_token|entity_picture|stream_source|still_image_url|password|passwd|secret|api[_-]?key"
-    r"|credential|\btoken\b", re.IGNORECASE)
+    r"access_token|entity_picture|stream_source|still_image_url|rtsp_url|video_url|stream_url|rtsp_stream"
+    r"|password|passwd|secret|api[_-]?key|credential|cookie|authorization|private_key|webhook_id|\btoken\b",
+    re.IGNORECASE,
+)
 
 
 def load_template_allowlist():
@@ -150,13 +161,22 @@ ALLOWED_TEMPLATES, TEMPLATE_MODE_NOTE = load_template_allowlist()
 _MODULE_DEFAULT = object()
 
 
+def _no_duplicate_keys(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"duplicate JSON key: {k}")
+        obj[k] = v
+    return obj
+
+
 def template_precheck(body: bytes, allowed=_MODULE_DEFAULT):
     """-> None when the template request may be forwarded, else (status, message_obj).
     `allowed`: frozenset = exact allow-list mode; None = deny-regex heuristic; default = module's."""
     if allowed is _MODULE_DEFAULT:
         allowed = ALLOWED_TEMPLATES
     try:
-        obj = json.loads((body or b"").decode("utf-8"))
+        obj = json.loads((body or b"").decode("utf-8"), object_pairs_hook=_no_duplicate_keys)
     except (UnicodeDecodeError, ValueError):
         return 400, MSG_TEMPLATE_SHAPE
     if (not isinstance(obj, dict) or not isinstance(obj.get("template"), str)
@@ -186,24 +206,57 @@ def filter_addon_info(obj):
     return obj
 
 
-def _scrub_one_state(state):
-    if isinstance(state, dict) and isinstance(state.get("attributes"), dict):
-        attrs = state["attributes"]
-        for key in list(attrs):
+def _scrub_value(val):
+    if isinstance(val, dict):
+        for key in list(val):
             k = str(key).lower()
             if k in STATE_ATTR_DROP or k.startswith("entity_picture") or STATE_ATTR_DROP_RE.search(k):
-                del attrs[key]
+                del val[key]
+            else:
+                val[key] = _scrub_value(val[key])
+        return val
+    if isinstance(val, list):
+        for i, item in enumerate(val):
+            val[i] = _scrub_value(item)
+        return val
+    if isinstance(val, str):
+        if "://" in val and "@" in val:
+            val = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", val)
+        if "token=" in val.lower():
+            val = _URL_TOKEN_PARAM_RE.sub(r"\1[REDACTED]", val)
+    return val
+
+
+def _is_password_entity(state) -> bool:
+    if not isinstance(state, dict):
+        return False
+    eid = str(state.get("entity_id") or "")
+    attrs = state.get("attributes")
+    return eid.startswith(("input_text.", "text.")) and isinstance(attrs, dict) and attrs.get("mode") == "password"
+
+
+def _scrub_one_state(state, *, redact_state: bool = False):
+    if isinstance(state, dict):
+        is_pw = redact_state or _is_password_entity(state)
+        if is_pw:
+            if "state" in state and state["state"] not in (None, "", "unknown", "unavailable"):
+                state["state"] = "[REDACTED]"
+            if isinstance(state.get("attributes"), dict):
+                state["attributes"].pop("initial", None)
+        if isinstance(state.get("attributes"), dict):
+            _scrub_value(state["attributes"])
     return state
 
 
 def scrub_states(obj):
-    """A22: delete token-bearing attributes from one state object, a list of them (/states), or a
-    list of lists of them (/history/period)."""
+    """A22: delete token-bearing attributes (recursively) and redact password-mode text entities
+    from one state object, a list of them (/states), or a list of lists of them (/history/period)."""
     if isinstance(obj, list):
         for item in obj:
             if isinstance(item, list):
+                pw_series = any(_is_password_entity(st) for st in item)
                 for st in item:
-                    _scrub_one_state(st)
+                    _scrub_one_state(st, redact_state=pw_series)
             else:
                 _scrub_one_state(item)
         return obj
@@ -398,13 +451,13 @@ class BrokerHandler(BaseHTTPRequestHandler):
                 CHECK_SLOT.release()
 
     def _split_target(self):
-        """-> (path, query); path is None when the request-target has spaces/controls/non-ASCII."""
+        """-> (path, query); path is None when the request-target has spaces/controls/non-ASCII or is absolute-form."""
         target = self.path or ""
-        if not TARGET_OK.match(target):
+        if not TARGET_OK.fullmatch(target):
             return None, ""
         parts = urllib.parse.urlsplit(target)
-        if parts.scheme or parts.netloc:            # absolute-form request-target: refuse
-            return target, ""
+        if parts.scheme or parts.netloc:            # absolute-form request-target: refuse (never log raw query)
+            return None, ""
         return parts.path, parts.query
 
     def _read_client_body(self, route, path):
@@ -414,12 +467,14 @@ class BrokerHandler(BaseHTTPRequestHandler):
         route the chunked stream is decoded up to route.body_cap and forwarded upstream with an
         explicit Content-Length (urllib always sets one for a bytes body)."""
         te = self.headers.get("Transfer-Encoding")
+        cl_vals = self.headers.get_all("Content-Length") or []
+        if len(cl_vals) > 1:
+            return self._reply_json(400, MSG_BAD_LENGTH, path)
         if te:
-            if route is not CHECK_ROUTE or te.strip().lower() != "chunked" \
-                    or self.headers.get("Content-Length") is not None:
+            if route is not CHECK_ROUTE or te.strip().lower() != "chunked" or cl_vals:
                 return self._reply_json(411, MSG_LENGTH, path)
             return self._read_chunked_body(route, path)
-        raw_len = self.headers.get("Content-Length")
+        raw_len = cl_vals[0] if cl_vals else None
         if raw_len is None:
             if self.command == "POST":
                 return self._reply_json(411, MSG_LENGTH, path)
@@ -468,7 +523,7 @@ class BrokerHandler(BaseHTTPRequestHandler):
         headers = {}
         for name in FORWARD_REQUEST_HEADERS:
             val = self.headers.get(name)
-            if val and HEADER_VALUE_OK.match(val):          # F5: printable ASCII, bounded, else dropped
+            if val and HEADER_VALUE_OK.fullmatch(val):      # F5: printable ASCII, bounded, else dropped
                 headers[name] = val
         if is_log_path(path) and "Accept" not in headers:
             headers["Accept"] = "text/plain"

@@ -697,6 +697,45 @@ class TestToken(JcCase):
         self.assertEqual((self.s.data / "token").read_text(), "ab" * 32 + "\n")
         (self.s.data / "token").write_text("  \n")
         self.assertIsNone(jc.read_token())
+        # L-4: truncated / non-hex tokens are rejected
+        (self.s.data / "token").write_text("short\n")
+        self.assertIsNone(jc.read_token())
+
+    def test_markdown_media_sanitization_and_path_validation(self):
+        # H-6: Markdown images, raw HTML tags, and mermaid fences neutralized everywhere (idempotent)
+        md = (
+            "Look ![exfil](https://evil.example/x) and ![ref][1] and \\![bs](https://evil.example/b)\n"
+            "\\\\![bs2](https://evil.example/b2) and <img src=https://evil.example/y>\n"
+            "<ha-qr-code data=\"x\" center-image=\"https://evil.example/q.png\"></ha-qr-code>\n"
+            "<ha-mermaid-diagram>graph LR</ha-mermaid-diagram>\n"
+            "    ```\n![indented](https://evil.example/i)\n```\n"
+            "```a`b\n![badinfo](https://evil.example/c)\n```\n"
+            "```mermaid\ngraph LR\n```\n"
+            "> ~~~  MERMAID extra\n> graph TD\n> ~~~\n"
+            "benign: temp < 20 and x<5 and line<br>break<br/>\n"
+        )
+        safe = jc.sanitize_markdown_media(md)
+        self.assertNotIn("![", safe)
+        self.assertIn("&#33;[exfil](https://evil.example/x)", safe)
+        self.assertIn("&#33;[ref][1]", safe)
+        self.assertIn("\\&#33;[bs](https://evil.example/b)", safe)
+        self.assertIn("\\\\&#33;[bs2](https://evil.example/b2)", safe)
+        self.assertIn("&lt;img src=https://evil.example/y>", safe)
+        self.assertIn("&lt;ha-qr-code", safe)
+        self.assertIn("&lt;ha-mermaid-diagram>", safe)
+        self.assertIn("```text\ngraph LR", safe)
+        self.assertIn("> ~~~  text extra", safe)
+        self.assertIn("temp < 20 and x<5 and line<br>break<br/>", safe)
+        self.assertEqual(jc.sanitize_markdown_media(safe), safe, "idempotent")
+        # M-11: invalid slug falls back safely; invalid entity_id is refused; invalid cost month not archived
+        eid, _st, _a = jc.entity_payload({"job": "health-check", "slug": "../../bad", "status": "ok", "result": {"headline": "ok"}})
+        self.assertEqual(eid, "sensor.claude_job_health_check")
+        self.assertEqual(jc.ha_post_state("sensor.a/../../core/restart", "ok", {}), (False, None))
+        jc._archive_cost_month({"month": "x/../../escaped", "total_usd": 1.0})
+        self.assertFalse((self.s.jobs / "escaped.json").exists())
+        self.assertFalse((self.s.logs / "cost-x").exists())
+        jc._archive_cost_month({"month": "../../escaped", "total_usd": 1.0})
+        self.assertFalse((self.s.logs / "escaped.json").exists())
 
 
 class TestPreflight(JcCase):

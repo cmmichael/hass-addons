@@ -31,7 +31,6 @@ import json
 import os
 import pathlib
 import re
-import socket
 import subprocess
 import sys
 
@@ -47,8 +46,8 @@ TEMPLATE_FILE = "claudecode_jobs.yaml.tmpl"
 BLUEPRINT_TEMPLATE_FILE = "schedule.blueprint.yaml"
 BLUEPRINT_REL_PATH = pathlib.Path("blueprints/automation/claudecode/schedule.yaml")
 EXCLUDE_LINE = "/" + PACKAGE_FILE
-TOKEN_RE = re.compile(r"^[0-9a-f]{%d}$" % jc.TOKEN_HEX_CHARS)
-HOSTNAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+TOKEN_RE = re.compile(r"\A[0-9a-f]{%d}\Z" % jc.TOKEN_HEX_CHARS)
+HOSTNAME_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,62}\Z")
 PLACEHOLDER_RE = re.compile(r"__[A-Z_]+__")
 USAGE_BEGIN, USAGE_END = "__USAGE_BEGIN__", "__USAGE_END__"     # comment-line markers around optional regions
 GENERATED_MARKER = "GENERATED"          # the one header line carrying the timestamp contains this word
@@ -92,15 +91,17 @@ def read_token(path: pathlib.Path, log: Log):
     if not token:
         log.error(f"no endpoint token at {path}; is enable_job_endpoint on?")
         return None
-    if not TOKEN_RE.match(token):
+    if not TOKEN_RE.fullmatch(token):
         log.error(f"endpoint token at {path} is malformed (expected 64 lowercase hex characters); "
                   f"run 'claude-job token rotate' and restart the add-on")
         return None
     return token
 
 
-def discover_hostname(log: Log) -> str:
-    """Supervisor `GET /addons/self/info` .data.hostname, else the container hostname (ha-facts §G)."""
+def discover_hostname(log: Log) -> str | None:
+    """Supervisor `GET /addons/self/info` .data.hostname; fails closed (None) when unavailable
+    because host_uts: true makes socket.gethostname() return the HA host's name rather than the
+    add-on's resolvable DNS label (M-6)."""
     status, body = ha_request("GET", "/addons/self/info", timeout=5)
     if 200 <= status < 300:
         try:
@@ -115,9 +116,8 @@ def discover_hostname(log: Log) -> str:
         why = f"Supervisor /addons/self/info answered HTTP {status}"
     else:
         why = "Supervisor unreachable"
-    host = socket.gethostname().split(".")[0].lower()
-    log.info(f"{why}; using the container hostname {host}")
-    return host
+    log.error(f"{why}; refusing to guess hostname under host_uts (pass --hostname to override)")
+    return None
 
 
 # ---- rendering -------------------------------------------------------------------------------
@@ -216,13 +216,34 @@ def _git(ha_config: pathlib.Path, *args):
 
 
 def resolve_exclude_path(ha_config: pathlib.Path):
-    """`git rev-parse --git-path info/exclude` (handles `.git` files/worktrees); fallback `.git/info/exclude`."""
+    """`git rev-parse --git-path info/exclude` (handles `.git` files/worktrees); fallback `.git/info/exclude`.
+    Confines the target to a genuine gitdir's info/exclude (no symlinked exclude, no arbitrary gitdir targets)."""
+    root = ha_config.resolve()
+
+    def _safe_exclude(p: pathlib.Path):
+        if p.is_symlink() or p.parent.is_symlink():
+            return None
+        cand = p.resolve()
+        if cand.parts[-2:] != ("info", "exclude"):
+            return None
+        try:
+            cand.relative_to(root)
+            return cand
+        except ValueError:
+            # Separate gitdir / worktree: allow only a real gitdir (has HEAD + objects dir).
+            gitdir = cand.parent.parent
+            if (gitdir / "HEAD").is_file() and (gitdir / "objects").is_dir():
+                return cand
+            return None
+
     cp = _git(ha_config, "rev-parse", "--git-path", "info/exclude")
     if cp is not None and cp.returncode == 0 and cp.stdout.strip():
         p = pathlib.Path(cp.stdout.strip())
-        return p if p.is_absolute() else ha_config / p
+        return _safe_exclude(p if p.is_absolute() else ha_config / p)
     dotgit = ha_config / ".git"
-    return dotgit / "info" / "exclude" if dotgit.is_dir() else None
+    if dotgit.is_dir():
+        return _safe_exclude(dotgit / "info" / "exclude")
+    return None
 
 
 def ensure_exclude_line(exclude: pathlib.Path) -> bool:
@@ -320,7 +341,9 @@ def main(argv=None) -> int:
         log.error("--port must be 1..65535 and --scan-interval/--usage-scan-interval positive numbers of seconds")
         return EXIT_NOTHING
     host = args.hostname if args.hostname else discover_hostname(log)
-    if not HOSTNAME_RE.match(host or ""):
+    if not host:
+        return EXIT_NOTHING
+    if not HOSTNAME_RE.fullmatch(host):
         log.error(f"refusing to render: hostname {host!r} is not a plain lowercase DNS label; pass --hostname")
         return EXIT_NOTHING
 

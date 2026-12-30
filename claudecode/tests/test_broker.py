@@ -193,6 +193,28 @@ class TestModuleSurface(unittest.TestCase):
         self.assertIs(self.m.match_route("GET", "/core/api/history/period/2026-08-18T00:00:00Z").postprocess, s)
         self.assertIsNone(self.m.match_route("GET", "/core/api/logbook").postprocess)
         self.assertIsNone(self.m.match_route("POST", "/core/api/template").postprocess)
+        # M-3: nested attributes, extra stream/auth keys, URL creds, and password-mode text entities
+        nested = s({
+            "entity_id": "sensor.cam_meta", "state": "ok",
+            "attributes": {
+                "rtsp_url": "rtsp://u:p@10.0.0.1/s",
+                "cookie": "sid=abc",
+                "authorization": "Bearer xyz",
+                "nested": {"api_key": "secret", "link": "https://user:pass@cam.local/live?token=tok123", "ok": 1},
+                "items": [{"private_key": "k", "label": "ok"}],
+            },
+        })
+        self.assertEqual(nested["attributes"], {
+            "nested": {"link": "https://[REDACTED]@cam.local/live?token=[REDACTED]", "ok": 1},
+            "items": [{"label": "ok"}],
+        })
+        pw_hist = s([[
+            {"entity_id": "input_text.pin", "state": "1234", "attributes": {"mode": "password", "initial": "0000", "friendly_name": "PIN"}},
+            {"entity_id": "input_text.pin", "state": "5678"},
+        ]])
+        self.assertEqual(pw_hist[0][0]["state"], "[REDACTED]")
+        self.assertNotIn("initial", pw_hist[0][0]["attributes"])
+        self.assertEqual(pw_hist[0][1]["state"], "[REDACTED]")
         with self.assertRaises(ValueError):
             s("string")
 
@@ -213,6 +235,9 @@ class TestModuleSurface(unittest.TestCase):
         # JSON \u escapes are decoded before the regex runs (was a bypass on raw bytes)
         escaped = b'{"template": "{{ state_attr(\'camera.door\', \'acc\\u0065ss\\u005ftoken\') }}"}'
         self.assertIn("\\u005f", escaped.decode())
+        # M-3: duplicate JSON keys are refused
+        dup = b'{"template": "{{ states(\'sensor.x\') }}", "template": "{{ states(\'sensor.y\') }}"}'
+        self.assertEqual(pre(dup, allowed=None)[0], SHAPE)
         self.assertEqual(pre(escaped, allowed=None), SECRET)
         # variables are scanned too
         self.assertEqual(pre(body("{{ state_attr(e, k) }}", variables={"e": "camera.door", "k": "access_token"}), allowed=None), SECRET)
