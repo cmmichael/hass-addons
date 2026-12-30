@@ -55,7 +55,7 @@ Simple enough to keep the flat `run.sh` style rather than `claudecode`'s
 
 Multi-stage Dockerfile:
 
-1. `FROM pomerium/pomerium:v0.33.6 AS pomerium` — the official image, pinned.
+1. `FROM pomerium/pomerium:v0.34.4@sha256:... AS pomerium` — the official image, pinned.
    It is multi-arch (amd64, arm64v8), so each architecture's local Supervisor
    build pulls the right binary.
 2. `FROM ${BUILD_FROM}` — the HA **Debian** base (from `build.yaml`),
@@ -70,7 +70,7 @@ base gives us bash/jq/s6.
 Why Debian and not the (smaller) Alpine base? The `pomerium` executable is a
 static Go binary, but at startup it extracts an embedded **Envoy** binary and
 execs it, and that Envoy is dynamically linked against glibc (upstream ships
-on distroless *debian12* for the same reason). On Alpine/musl Envoy fails
+on distroless *debian13* for the same reason). On Alpine/musl Envoy fails
 with `fork/exec .../envoy: no such file or directory` and the proxy never
 listens. The Dockerfile also re-declares upstream's `ENV
 AUTOCERT_DIR=/data/autocert` so file-mode configs inherit a persistent
@@ -198,7 +198,7 @@ Option → config mapping:
 ### `file` mode
 
 Power users set `config_mode: file` and drop a complete `pomerium.yaml`
-into the add-on's config directory (`addon_config:rw`, i.e.
+into the add-on's config directory (`addon_config:ro`, i.e.
 `/addon_configs/<repo>_pomerium/pomerium.yaml` on the host, `/config/`
 inside the container). The file is passed to Pomerium verbatim — no merging.
 Merging generated + user config was considered and rejected: deep-merge
@@ -228,10 +228,10 @@ config is worse than owning the whole file.
 - Default-deny route policies (see above).
 - The add-on requests no HA/Supervisor API access, no `docker_api`, no
   `full_access` — it is a plain network service. Only `/ssl` (ro),
-  `/addon_config` (rw), and its private `/data`.
+  `/addon_config` (ro), and its private `/data`.
 - Generated config is root-only (`0600`) inside the container's private
   `/data` volume.
-- Pinned upstream version (`v0.33.6`); bumping it is an explicit add-on
+- Pinned upstream version (`v0.34.4`); bumping it is an explicit add-on
   release with a changelog entry.
 
 ## Alternatives considered

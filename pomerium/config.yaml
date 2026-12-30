@@ -1,6 +1,6 @@
 name: Pomerium
 description: Identity-aware reverse proxy - secure external access to Home Assistant and add-ons with SSO, no VPN needed
-version: "0.1.1"
+version: "0.1.2"
 slug: pomerium
 url: https://github.com/con-ant/hass-addons
 arch:
@@ -12,7 +12,7 @@ panel_icon: mdi:shield-lock
 panel_title: Pomerium
 map:
   - ssl:ro
-  - addon_config:rw
+  - addon_config:ro
 options:
   config_mode: options
   autocert: true
