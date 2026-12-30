@@ -85,6 +85,29 @@ class TestClaudeLoginUrl(unittest.TestCase):
         self.assertIn("No login URL found", r.stderr)
         self.assertFalse(os.path.exists(self.out))
 
+    def test_rejects_lookalike_host_and_userinfo_spoofing(self):
+        self.start_session(
+            "https://claude.ai.evil.example/oauth/authorize",
+            "https://claude.ai@evil.example/oauth/authorize",
+        )
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("No login URL found", r.stderr)
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_replaces_preexisting_symlink_without_following(self):
+        target = os.path.join(self.tmp, "victim.txt")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("keep me\n")
+        os.symlink(target, self.out)
+        self.start_session(BANNER, URL)
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.islink(self.out))
+        with open(target, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "keep me\n")
+        self.assertEqual(os.stat(self.out).st_mode & 0o777, 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

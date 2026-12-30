@@ -57,14 +57,17 @@ check_login
 # directory - which can be another pane's, or one started from claude.ai
 # through the Remote Control server (Claude Jobs keep their transcripts
 # elsewhere, so never a job's).
-PANE_STATE=/run/claudecode/panes/${TMUX_PANE#%}
+PANE_STATE=""
+if [[ "${TMUX_PANE:-}" =~ ^%[0-9]+$ ]]; then
+  PANE_STATE=/run/claudecode/panes/${TMUX_PANE#%}
+fi
 TERMINAL_SESSION=/data/claudecode/terminal-session-id
 resume_args() {
   local sid proj
   # Claude Code keeps transcripts under projects/<cwd with every
   # non-alphanumeric character turned into "-">.
   proj=$(pwd | sed 's/[^A-Za-z0-9]/-/g')
-  for sid in "$([ -n "$TMUX_PANE" ] && cat "$PANE_STATE/session-id" 2>/dev/null)" \
+  for sid in "$([ -n "$PANE_STATE" ] && cat "$PANE_STATE/session-id" 2>/dev/null)" \
              "$(cat "$TERMINAL_SESSION" 2>/dev/null)"; do
     if [[ "$sid" =~ ^[0-9A-Fa-f-]{36}$ ]] && [ -f "/root/.claude/projects/$proj/$sid.jsonl" ]; then
       echo "--resume $sid $CLAUDE_FLAGS"
@@ -116,7 +119,7 @@ if [ -n "$AUTO_LAUNCH_ARGS" ]; then
     # conversation, without counting it as a failure. The mark alone decides
     # (claude exits 143 on SIGTERM today, but nothing else depends on that),
     # and rm both tests and consumes it.
-    if [ -n "$TMUX_PANE" ] && rm "$PANE_STATE/restart-for-update" 2>/dev/null; then
+    if [ -n "$PANE_STATE" ] && rm "$PANE_STATE/restart-for-update" 2>/dev/null; then
       AUTO_LAUNCH_ARGS=$(resume_args)
       echo "[INFO] Restarting Claude Code onto the installed update (claude $AUTO_LAUNCH_ARGS)" >&2
       fast_fails=0
@@ -163,7 +166,7 @@ else
   # still moves it onto an update, so its mark has to be honoured here as
   # well; without that the SIGTERM just ended the session.
   claude
-  while [ -n "$TMUX_PANE" ] && rm "$PANE_STATE/restart-for-update" 2>/dev/null; do
+  while [ -n "$PANE_STATE" ] && rm "$PANE_STATE/restart-for-update" 2>/dev/null; do
     echo "[INFO] Restarting Claude Code onto the installed update (claude $(resume_args))" >&2
     check_login
     # shellcheck disable=SC2046  # resume_args is intentionally word-split

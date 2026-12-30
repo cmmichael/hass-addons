@@ -60,6 +60,7 @@ done
 [ "${pid:-0}" -gt 1 ] || exit 0
 
 if [ -n "$TMUX_PANE" ]; then
+  [[ "$TMUX_PANE" =~ ^%[0-9]+$ ]] || exit 0
   # Exactly `<interpreter> /usr/local/bin/claude-auto-launch`, as tmux or ttyd
   # start it: a tool shell whose command merely mentions the launcher does not
   # count.

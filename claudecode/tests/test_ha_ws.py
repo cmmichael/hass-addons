@@ -1,5 +1,7 @@
 """ha-ws against a fake Home Assistant WebSocket server: the greeting that shares a read with
 the HTTP 101, stop-on-failure vs --keep-going, non-result replies, timeouts and one-line errors."""
+import base64
+import hashlib
 import json
 import os
 import socket
@@ -12,6 +14,7 @@ import unittest
 from testlib import BIN_DIR, SUPERVISOR_TOKEN, run_cli
 
 HA_WS = BIN_DIR / "ha-ws"
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 def frame(obj):
@@ -67,9 +70,15 @@ class TestHaWs(unittest.TestCase):
         d = b""
         while b"\r\n\r\n" not in d:
             d += c.recv(4096)
+        key = ""
+        for line in d.split(b"\r\n"):
+            if line.lower().startswith(b"sec-websocket-key:"):
+                key = line.split(b":", 1)[1].strip().decode()
+        accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
         # One write on purpose: 101 + auth_required arrive in the same read.
-        c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
-                  b"Connection: Upgrade\r\n\r\n" + frame({"type": "auth_required"}))
+        c.sendall((f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                   f"Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").encode()
+                  + frame({"type": "auth_required"}))
         read_msg(c)
         c.sendall(frame({"type": "auth_ok"}))
         while True:
@@ -143,6 +152,13 @@ class TestHaWs(unittest.TestCase):
         r = self.run_ws('{"type": "a"}', token="")
         self.assertEqual(r.returncode, 2)
         self.assertIn("SUPERVISOR_TOKEN is not set", r.stderr)
+
+    def test_disallowed_host_is_refused(self):
+        env = dict(os.environ, SUPERVISOR_TOKEN=SUPERVISOR_TOKEN, HA_WS_HOST="evil.example",
+                   HA_WS_PORT=str(self.srv.getsockname()[1]))
+        rc, _out, err = run_cli([sys.executable, HA_WS, '{"type": "a"}'], env, timeout=30)
+        self.assertEqual(rc, 2)
+        self.assertIn("disallowed HA_WS_HOST", err)
 
 
 if __name__ == "__main__":

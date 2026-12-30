@@ -23,6 +23,7 @@ registry updates, lovelace/config/save, energy/save_prefs, recorder statistics q
 Talks to the Supervisor proxy with $SUPERVISOR_TOKEN.
 """
 import base64
+import hashlib
 import json
 import os
 import socket
@@ -32,8 +33,12 @@ import time
 
 HOST = os.environ.get("HA_WS_HOST", "supervisor")        # overridable for tests
 PORT = int(os.environ.get("HA_WS_PORT", "80"))
+ALLOWED_HOSTS = ("supervisor", "127.0.0.1", "localhost", "::1")
 PATH = "/core/websocket"
 CONNECT_TIMEOUT = 30
+MAX_HANDSHAKE_BYTES = 65536
+MAX_MESSAGE_BYTES = 64 * 1024 * 1024
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 class Fail(Exception):
@@ -42,6 +47,8 @@ class Fail(Exception):
 
 class Conn:
     def __init__(self):
+        if HOST not in ALLOWED_HOSTS:
+            raise Fail(f"disallowed HA_WS_HOST: {HOST}")
         try:
             self.s = socket.create_connection((HOST, PORT), timeout=CONNECT_TIMEOUT)
         except OSError as e:
@@ -66,10 +73,22 @@ class Conn:
             if not chunk:
                 raise Fail("handshake failed: connection closed")
             resp += chunk
+            if len(resp) > MAX_HANDSHAKE_BYTES and b"\r\n\r\n" not in resp:
+                raise Fail("handshake failed: response headers too large")
         head, self.buf = resp.split(b"\r\n\r\n", 1)
-        status = head.split(b"\r\n", 1)[0].decode(errors="replace")
+        lines = head.split(b"\r\n")
+        status = lines[0].decode(errors="replace")
         if " 101 " not in status + " ":
             raise Fail(f"handshake failed: {status}")
+        expected_accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+        accept = None
+        for line in lines[1:]:
+            if b":" in line:
+                k, v = line.split(b":", 1)
+                if k.strip().lower() == b"sec-websocket-accept":
+                    accept = v.strip().decode(errors="replace")
+        if accept != expected_accept:
+            raise Fail("handshake failed: invalid Sec-WebSocket-Accept")
 
     def send(self, payload: bytes, opcode=0x1):
         mask = os.urandom(4)
@@ -93,7 +112,7 @@ class Conn:
                 if left <= 0:
                     raise socket.timeout()
                 self.s.settimeout(left)
-            chunk = self.s.recv(max(65536, n - len(self.buf)))
+            chunk = self.s.recv(min(65536, n - len(self.buf)))
             if not chunk:
                 raise Fail("connection closed by Home Assistant")
             self.buf += chunk
@@ -103,6 +122,7 @@ class Conn:
     def recv(self):
         """One complete message (reassembles continuation frames, answers pings)."""
         parts = []
+        total = 0
         while True:
             b1, b2 = self.recv_exact(2)
             fin, opcode = b1 & 0x80, b1 & 0x0F
@@ -111,6 +131,8 @@ class Conn:
                 n = struct.unpack(">H", self.recv_exact(2))[0]
             elif n == 127:
                 n = struct.unpack(">Q", self.recv_exact(8))[0]
+            if n > MAX_MESSAGE_BYTES or total + n > MAX_MESSAGE_BYTES:
+                raise Fail(f"frame exceeds maximum allowed size ({MAX_MESSAGE_BYTES} bytes)")
             payload = self.recv_exact(n) if n else b""
             if opcode == 0x9:  # ping -> pong; it must be a pong frame: HA drops the
                 self.send(payload, 0xA)  # connection ("invalid JSON") if it arrives as text
@@ -122,6 +144,7 @@ class Conn:
                 reason = payload[2:].decode(errors="replace").strip()
                 raise Fail("connection closed by Home Assistant"
                            + (f" (code {code}{': ' + reason if reason else ''})" if code else ""))
+            total += n
             parts.append(payload)
             if fin:
                 return json.loads(b"".join(parts).decode())

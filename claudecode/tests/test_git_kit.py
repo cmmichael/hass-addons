@@ -54,9 +54,11 @@ class KitRepo(unittest.TestCase):
 
 class TestGitignoreTemplate(KitRepo):
     def test_credentials_are_ignored(self):
-        for rel in ("secrets.yaml", "esphome/secrets.yaml", ".cloud/x", "claudecode_jobs.yaml",
+        for rel in ("secrets.yaml", "secrets.yml", "esphome/secrets.yaml", "zigbee2mqtt/secret.yaml",
+                    ".cloud/x", "claudecode_jobs.yaml", "packages/claudecode_jobs.yaml", "claude-login-url.txt",
                     ".storage/auth", ".storage/auth_provider.homeassistant", ".storage/core.config_entries",
                     ".storage/application_credentials", ".storage/mobile_app", ".storage/some_integration_token",
+                    ".storage/backup",
                     ".claudecode/.credentials.json", ".claudecode/.claude.json", ".claudecode/gh/hosts.yml",
                     ".claudecode/projects/p/memory/MEMORY.md", ".claudecode/jobs/state/x.json",
                     ".claudecode/jobs/logs/x.jsonl", ".claudecode/jobs/_notify.yaml",
@@ -64,7 +66,7 @@ class TestGitignoreTemplate(KitRepo):
                     "home-assistant.log", "ssl/server.key", "cert.pem",
                     "zigbee2mqtt/coordinator_backup.json", "zigbee2mqtt/configuration.yaml",
                     "SERVICE_ACCOUNT.json", "my-service-account-1234.json", ".google.token", "nest.conf",
-                    ".env"):
+                    ".env", ".env.local", "id_ecdsa", "id_dsa"):
             self.assertTrue(self.ignored(rel), rel)
 
     def test_valuable_files_are_tracked(self):
@@ -100,10 +102,16 @@ class TestPreCommit(KitRepo):
 
     def test_unignored_token_store_is_refused(self):
         (self.repo / ".gitignore").write_text("")          # a blacklist-less repo
-        write(self.repo, ".storage/core.config_entries")
+        for rel in (".storage/core.config_entries", ".storage/backup",
+                    "packages/claudecode_jobs.yaml", "claude-login-url.txt",
+                    ".env.prod", "foo_service_account.json", ".claudecode/settings.json.corrupt.123"):
+            write(self.repo, rel)
         r = self.precommit()
         self.assertEqual(r.returncode, 1)
-        self.assertIn(".storage/core.config_entries", r.stdout)
+        for rel in (".storage/core.config_entries", ".storage/backup",
+                    "packages/claudecode_jobs.yaml", "claude-login-url.txt",
+                    ".env.prod", "foo_service_account.json", ".claudecode/settings.json.corrupt.123"):
+            self.assertIn(rel, r.stdout)
 
     def test_ignored_dashboard_is_refused(self):
         with open(self.repo / ".gitignore", "a") as f:
@@ -142,11 +150,37 @@ class TestPreCommit(KitRepo):
     def test_private_key_under_any_name_is_refused(self):
         write(self.repo, "google/creds.json", json.dumps(
             {"private_key": "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n"}))
+        write(self.repo, "gpg.asc", "-----BEGIN PGP PRIVATE KEY BLOCK-----\nAAAA\n")
         write(self.repo, "custom_components/x/tests/fixture.txt", "-----BEGIN RSA PRIVATE KEY-----\n")
         r = self.precommit()
         self.assertEqual(r.returncode, 1)
         self.assertIn("  google/creds.json", r.stdout)
+        self.assertIn("  gpg.asc", r.stdout)
         self.assertNotIn("custom_components", r.stdout)
+
+    def test_ssh_pub_allowed_and_z2m_negation_respected(self):
+        # SSH public keys are allowed, private keys refused; private key misnamed .pub still caught
+        write(self.repo, "keys/id_ed25519.pub", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 test@host\n")
+        git(self.repo, "add", "-f", "keys/id_ed25519.pub")
+        r = self.precommit(stage=False)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        write(self.repo, "keys/id_ed25519", "not-a-header\n")
+        git(self.repo, "add", "-f", "keys/id_ed25519")
+        r = self.precommit(stage=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("keys/id_ed25519", r.stdout)
+        git(self.repo, "rm", "-q", "--cached", "keys/id_ed25519")
+        # zigbee2mqtt/configuration.yaml: refused when force-added without explicit negation,
+        # allowed once opted in via "!/zigbee2mqtt/configuration.yaml" in .gitignore.
+        write(self.repo, "zigbee2mqtt/configuration.yaml", "homeassistant: true\n")
+        git(self.repo, "add", "-f", "zigbee2mqtt/configuration.yaml")
+        r = self.precommit(stage=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("zigbee2mqtt/configuration.yaml", r.stdout)
+        with open(self.repo / ".gitignore", "a") as f:
+            f.write("\n!/zigbee2mqtt/configuration.yaml\n")
+        r = self.precommit(stage=False)
+        self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_staged_content_is_checked_not_the_working_tree(self):
         write(self.repo, "automations.yaml", "- id: a\n  alias: [unclosed\n")
@@ -283,6 +317,41 @@ class TestGitBackup(KitRepo):
         r = self.backup()
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("git add failed", r.stdout)
+
+    def test_unstages_new_secret_while_still_backing_up_clean_changes(self):
+        (self.repo / ".gitignore").write_text("")             # custom blacklist without secrets
+        write(self.repo, "secrets.yaml", "api_key: s3cret\n")
+        write(self.repo, "automations.yaml", "[]\n")
+        r = self.backup()
+        self.assertEqual(r.returncode, 1)                     # visibly flags skipped secret
+        self.assertIn("skipped and unstaged", r.stdout)
+        self.assertIn("secrets.yaml", r.stdout)
+        # Working tree untouched, index clean, clean file committed & pushed, secret NOT in remote
+        self.assertTrue((self.repo / "secrets.yaml").exists())
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only").stdout.strip(), "")
+        remote_files = git(self.remote, "ls-tree", "-r", "--name-only", "main").stdout.splitlines()
+        self.assertIn("automations.yaml", remote_files)
+        self.assertNotIn("secrets.yaml", remote_files)
+
+    def test_unchanged_already_tracked_secret_does_not_stall_backups(self):
+        write(self.repo, ".storage/backup", "{}\n")
+        git(self.repo, "add", "-f", ".storage/backup")
+        git(self.repo, "commit", "-q", "-m", "preexisting")
+        write(self.repo, "automations.yaml", "[]\n")
+        r = self.backup()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        remote_files = git(self.remote, "ls-tree", "-r", "--name-only", "main").stdout.splitlines()
+        self.assertIn("automations.yaml", remote_files)
+
+    def test_push_error_redacts_embedded_credentials(self):
+        # Simulate transport output echoing a remote URL with embedded credentials (e.g. older git/proxy).
+        hook = self.remote / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\necho 'error pushing to https://user:ghp_SUPERSECRET@example.invalid/repo.git' >&2\nexit 1\n")
+        os.chmod(hook, 0o755)
+        r = self.backup()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("ghp_SUPERSECRET", r.stdout + r.stderr)
+        self.assertIn("https://[REDACTED]@example.invalid/repo.git", r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

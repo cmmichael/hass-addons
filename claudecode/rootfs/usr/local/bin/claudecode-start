@@ -235,7 +235,6 @@ stop_ttyd() {
       sleep 0.5
     done
     kill -KILL "$proxy_pid" 2>/dev/null
-    pkill -TERM -P "$proxy_pid" 2>/dev/null || true
     wait "$proxy_pid" 2>/dev/null
   fi
 }
@@ -270,7 +269,7 @@ signal_job_runs() {  # instant: TERM lands early so runners publish `aborted` wh
   # runner see an external kill instead (integration review #1).
   local pg n=0
   for pg in $(job_groups '.pgid // empty'); do
-    case "$pg" in (''|*[!0-9]*) continue ;; esac
+    case "$pg" in (''|0|1|*[!0-9]*) continue ;; esac
     kill -TERM -- "-$pg" 2>/dev/null && n=$((n + 1))
   done
   [ "$n" -gt 0 ] && info "Signalled $n job process group(s) to stop"
@@ -281,14 +280,14 @@ reap_job_runs() {  # <= JOB_STOP_GRACE_SECS, then KILL whatever is left
   for ((i = 0; i < JOB_STOP_GRACE_SECS * 2; i++)); do
     alive=""
     for pg in $(job_groups); do
-      case "$pg" in (''|*[!0-9]*) continue ;; esac
+      case "$pg" in (''|0|1|*[!0-9]*) continue ;; esac
       kill -0 -- "-$pg" 2>/dev/null && alive=1
     done
     [ -n "$alive" ] || break
     sleep 0.5
   done
   for pg in $(job_groups); do
-    case "$pg" in (''|*[!0-9]*) continue ;; esac
+    case "$pg" in (''|0|1|*[!0-9]*) continue ;; esac
     kill -KILL -- "-$pg" 2>/dev/null
   done
   [ -n "$alive" ] && warn "Job runs did not exit within ${JOB_STOP_GRACE_SECS}s; killed"
@@ -369,6 +368,7 @@ setup_persist_dir() {
     warn "Skipping persistent config setup; nothing will persist across restarts"
     return 0
   fi
+  chmod 700 "$PERSIST_DIR/config" "$PERSIST_DIR/gh" 2>/dev/null || true
   cp /usr/share/claudecode/CLAUDE.addon.md "$PERSIST_DIR/CLAUDE.md" \
     || warn "Could not refresh CLAUDE.md in the config dir"
   if [ ! -f "$PERSIST_DIR/CLAUDE.user.md" ]; then
@@ -393,9 +393,12 @@ setup_persist_dir() {
     ln -s "$PERSIST_DIR/config" /root/.config/claude-code || warn "Could not link /root/.config/claude-code"
   fi
   if [ ! -L /root/.claude.json ]; then
-    touch "$PERSIST_DIR/.claude.json" || warn "Could not create .claude.json"
+    (umask 077 && touch "$PERSIST_DIR/.claude.json") || warn "Could not create .claude.json"
+    chmod 600 "$PERSIST_DIR/.claude.json" 2>/dev/null || true
     rm -f /root/.claude.json
     ln -s "$PERSIST_DIR/.claude.json" /root/.claude.json || warn "Could not link /root/.claude.json"
+  elif [ -f "$PERSIST_DIR/.claude.json" ]; then
+    chmod 600 "$PERSIST_DIR/.claude.json" 2>/dev/null || true
   fi
   if [ ! -L /root/.config/gh ]; then
     rm -rf /root/.config/gh
@@ -419,7 +422,7 @@ read_options() {
   RC_PREFIX=$(opt '.remote_control_session_prefix // "HomeAssistant"')
   RC_SERVER=$(opt '.remote_control_server // false')
   AUTO_LAUNCH=$(opt '.auto_launch_claude // "continue"')
-  EXTRA_PKGS=$(opt '.extra_npm_packages // [] | join(" ")')
+  mapfile -t EXTRA_PKGS_ARR < <(jq -r '.extra_npm_packages // [] | .[]' "$OPTS" 2>/dev/null)
   JOB_DEFAULT_MODEL=$(opt '.job_default_model // "opus"')
   ENABLE_JOBS=$(opt '.enable_job_endpoint // false')
   ENABLE_STDIN_RUNNER=$(opt '.enable_stdin_runner // false')
@@ -435,9 +438,10 @@ read_options() {
 }
 
 scrub_legacy_token() {
-  # Versions before 1.2.65-con.1 persisted $SUPERVISOR_TOKEN into settings.json.
-  jq -e '.mcpServers.homeassistant.env.HASS_TOKEN' "$SETTINGS_FILE" > /dev/null 2>&1 || return 0
-  if settings_set 'del(.mcpServers.homeassistant.env.HASS_TOKEN)'; then
+  # Versions before 1.2.65-con.1 persisted $SUPERVISOR_TOKEN into settings.json
+  # as HASS_TOKEN (and briefly HA_TOKEN).
+  jq -e '.mcpServers.homeassistant.env | (.HASS_TOKEN // .HA_TOKEN)' "$SETTINGS_FILE" > /dev/null 2>&1 || return 0
+  if settings_set 'del(.mcpServers.homeassistant.env.HASS_TOKEN, .mcpServers.homeassistant.env.HA_TOKEN)'; then
     info "Removed a Supervisor token that older versions persisted into settings.json"
     info "That file lives in your HA config dir and is included in backups"
   else
@@ -641,15 +645,24 @@ maybe_update_claude() {
 }
 
 install_extra_npm_packages() {
-  [ -n "$EXTRA_PKGS" ] || return 0
-  local prefix=$PERSIST_DIR/npm-global log=/tmp/npm-extra.log rc
+  [ "${#EXTRA_PKGS_ARR[@]}" -gt 0 ] || return 0
+  local prefix=$PERSIST_DIR/npm-global log=/tmp/npm-extra.log rc pkg
+  local -a valid_pkgs=()
+  for pkg in "${EXTRA_PKGS_ARR[@]}"; do
+    [ -n "$pkg" ] || continue
+    case "$pkg" in
+      -*) warn "Skipping invalid extra_npm_packages entry starting with '-': $pkg"; continue ;;
+    esac
+    valid_pkgs+=("$pkg")
+  done
+  [ "${#valid_pkgs[@]}" -gt 0 ] || return 0
   if ! mkdir -p "$prefix"; then
     warn "Could not create $prefix; skipping extra_npm_packages"
     return 0
   fi
-  info "Installing extra_npm_packages: $EXTRA_PKGS"
-  # shellcheck disable=SC2086  # EXTRA_PKGS is a space-separated list
-  timeout -k 10 180 npm install -g --prefix="$prefix" $EXTRA_PKGS > "$log" 2>&1
+  info "Installing extra_npm_packages: ${valid_pkgs[*]}"
+  env -u SUPERVISOR_TOKEN -u HA_TOKEN -u HASSIO_TOKEN \
+    timeout -k 10 180 npm install -g --prefix="$prefix" -- "${valid_pkgs[@]}" > "$log" 2>&1
   rc=$?
   tail -5 "$log" 2>/dev/null
   case $rc in
@@ -832,7 +845,7 @@ setup_job_dirs() {
   # A hard kill (watchdog SIGKILL, container restart) can strand a refreshed
   # .credentials.json in the job config dir; reconcile it into the shared store
   # at boot (no runs are live yet). The endpoint's daily tick is the backstop.
-  python3 -c "import sys; sys.path.insert(0, '/usr/local/lib/claude-job'); \
+  python3 -P -c "import sys; sys.path.insert(0, '/usr/local/lib/claude-job'); \
 import jobcommon as jc; jc.reconcile_job_credentials()" 2>/dev/null \
     || warn "Boot-time credentials reconcile failed (continuing)"
   # /run is wiped with the container; a leftover `stopping` flag or pgid file
@@ -912,13 +925,16 @@ render_job_package() {
 # even though nothing HA-side is polling yet. The loop ends when on_stop
 # touches $RUN_DIR/stopping.
 publish_endpoint_error() {  # $1 = reason, $2 = fast crash count
+  local -
+  { set +x; } 2>/dev/null
   local body
   body=$(jq -nc --arg r "$1" --arg n "$2" \
     --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     '{state: "error", attributes: {reason: $r, fast_crashes: ($n | tonumber), since: $t, friendly_name: "Claude Jobs endpoint", icon: "mdi:server-off"}}') || return 0
-  curl -fsS --max-time 5 -o /dev/null -X POST \
-    -H "Authorization: Bearer $SUPERVISOR_TOKEN" -H 'Content-Type: application/json' \
-    -d "$body" http://supervisor/core/api/states/sensor.claude_jobs_endpoint 2>/dev/null || true
+  printf 'Authorization: Bearer %s\n' "$SUPERVISOR_TOKEN" \
+    | curl -fsS --max-time 5 -o /dev/null -X POST \
+        -H @- -H 'Content-Type: application/json' \
+        -d "$body" http://supervisor/core/api/states/sensor.claude_jobs_endpoint 2>/dev/null || true
 }
 start_job_endpoint() {
   if [ "$ENABLE_JOBS" != "true" ]; then
@@ -926,6 +942,7 @@ start_job_endpoint() {
     return 0
   fi
   (
+    { set +x; } 2>/dev/null
     trap - INT QUIT
     exec < /dev/null
     backoff=1 fast=0

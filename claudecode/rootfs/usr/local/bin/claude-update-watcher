@@ -60,8 +60,19 @@ RC_MARK=${CLAUDE_RC_RESTART_MARK:-/run/claudecode/rc-restart}
 CLI_VERSION_FILE=${CLAUDE_CLI_VERSION_FILE:-/data/claudecode/cli-version}
 CLI_BAD_FILE=${CLAUDE_CLI_BAD_FILE:-/data/claudecode/cli-bad}          # releases a boot could not bring back
 CLI_VERIFIED_FILE=${CLAUDE_CLI_VERIFIED_FILE:-/run/claudecode/cli-verified}  # read by claudecode-start's on_stop
+CLAUDE_EXE_PREFIX=${CLAUDE_UPDATE_EXE_PREFIX:-/usr/local/lib/node_modules/@anthropic-ai/}
+LAUNCHER_PATH=${CLAUDE_AUTO_LAUNCH_PATH:-/usr/local/bin/claude-auto-launch}
 BOOT=$(awk '/^btime/ {print $2}' /proc/stat)
 HZ=$(getconf CLK_TCK 2>/dev/null || echo 100)
+
+read_epoch() {  # $1 = file -> non-negative integer or 0
+  local v
+  v=$(cat "$1" 2>/dev/null)
+  [[ "$v" =~ ^(0|[1-9][0-9]*)$ ]] && printf '%s\n' "$v" || printf '0\n'
+}
+is_claude_exe() {  # $1 = readlink(/proc/<pid>/exe)
+  case "$1" in "${CLAUDE_EXE_PREFIX}"*) return 0 ;; *) return 1 ;; esac
+}
 
 info() { echo "[$(date +%H:%M:%S)] [INFO] $*"; }
 warn() { echo "[$(date +%H:%M:%S)] [WARN] $*"; }
@@ -118,7 +129,7 @@ installed_ok() {
     "$key:ok") BIN=$bin; return 0 ;;
     "$key:bad:"*) [ $((now - ${verified##*:})) -lt "$BAD_RETRY_SECS" ] && return 1 ;;
   esac
-  if out=$(timeout 30 "$bin" --version < /dev/null 2>&1); then
+  if out=$(env -u SUPERVISOR_TOKEN -u HA_TOKEN -u HASSIO_TOKEN timeout 30 "$bin" --version < /dev/null 2>&1); then
     verified="$key:ok"
     BIN=$bin
     # No version in the answer: INSTALLED_VERSION stays empty, which matches
@@ -162,7 +173,7 @@ on_installed() {  # $1 = pid
   key=$(stat -L -c '%i-%s-%Y' "/proc/$1/exe" 2>/dev/null) || return 1
   now=$(date +%s)
   if [ -z "${release_of[$key]}" ] && [ $((now - ${asked_at[$key]:-0})) -ge "$BAD_RETRY_SECS" ]; then
-    out=$(version_in "$(timeout 30 "/proc/$1/exe" --version < /dev/null 2>/dev/null)")
+    out=$(version_in "$(env -u SUPERVISOR_TOKEN -u HA_TOKEN -u HASSIO_TOKEN timeout 30 "/proc/$1/exe" --version < /dev/null 2>/dev/null)")
     [ -e "/proc/$1/exe" ] || return 1   # it exited meanwhile: that is no answer about its binary
     release_of[$key]=$out
     asked_at[$key]=$now
@@ -177,7 +188,7 @@ pane_claude() {  # $1 = pane root pid
   local kid exe
   for kid in $(pgrep -P "$1" 2>/dev/null); do
     exe=$(readlink "/proc/$kid/exe" 2>/dev/null) || continue
-    case $exe in */@anthropic-ai/*) echo "$kid"; return 0 ;; esac
+    is_claude_exe "$exe" && { echo "$kid"; return 0; }
   done
   return 1
 }
@@ -198,9 +209,9 @@ server_idle() {  # $1 = server pid
   # All descendants, not just children: a release that spawns sessions
   # through an intermediate process must not look like a server with none.
   for kid in $(descendants "$1"); do
-    case $(readlink "/proc/$kid/exe" 2>/dev/null) in */@anthropic-ai/*) ;; *) continue ;; esac
-    lp=$(cat "$PROCS/$kid/last-prompt" 2>/dev/null); lp=${lp:-0}
-    ls=$(cat "$PROCS/$kid/last-stop" 2>/dev/null); ls=${ls:-0}
+    is_claude_exe "$(readlink "/proc/$kid/exe" 2>/dev/null)" || continue
+    lp=$(read_epoch "$PROCS/$kid/last-prompt")
+    ls=$(read_epoch "$PROCS/$kid/last-stop")
     started=$(( BOOT + $(awk '{sub(/.*\) /, ""); print $20}' "/proc/$kid/stat" 2>/dev/null || echo 0) / HZ ))  # starttime; comm may hold spaces
     last=$lp; [ "$ls" -gt "$last" ] && last=$ls; [ "$started" -gt "$last" ] && last=$started
     if [ "$lp" -gt "$ls" ] && [ $((now - lp)) -lt "$STALE_TURN_SECS" ]; then return 1; fi
@@ -222,7 +233,7 @@ old_claudes() {
   local exe pid kind started list="" rc_pids=""
   [ -n "$rpid" ] && rc_pids="$rpid $(descendants "$rpid" | tr '\n' ' ')"
   for exe in /proc/[0-9]*/exe; do
-    case $(readlink "$exe" 2>/dev/null) in */@anthropic-ai/*) ;; *) continue ;; esac
+    is_claude_exe "$(readlink "$exe" 2>/dev/null)" || continue
     pid=${exe#/proc/}; pid=${pid%/exe}
     on_installed "$pid" && continue
     [ -e "$exe" ] || continue
@@ -250,24 +261,29 @@ while sleep "$POLL_SECS"; do
   mapfile -t panes < <(tmux list-panes -a -F '#{pane_id} #{pane_pid} #{window_activity} #{session_activity}' 2>/dev/null)
   for line in "${panes[@]}"; do
     read -r pane root win_act sess_act <<< "$line"
+    [[ "$pane" =~ ^%[0-9]+$ ]] || continue
+    [[ "$win_act" =~ ^[0-9]+$ ]] || win_act=0
+    [[ "$sess_act" =~ ^[0-9]+$ ]] || sess_act=0
     [ -n "${live[$pane]}" ] || live[$pane]=$now   # first seen: a full STALE_TURN_SECS before a turn counts as over
-    if [ "${win_act:-0}" -gt "${seen_out[$pane]:-0}" ]; then
+    if [ "$win_act" -gt "${seen_out[$pane]:-0}" ]; then
       streak[$pane]=$(( ${streak[$pane]:-0} + 1 ))
     else
       streak[$pane]=0
     fi
-    seen_out[$pane]=${win_act:-0}
+    seen_out[$pane]=$win_act
     [ "${streak[$pane]}" -ge "$LIVE_POLLS" ] && live[$pane]=$now
-    [ "${sess_act:-0}" -gt "${live[$pane]}" ] && live[$pane]=$sess_act
+    [ "$sess_act" -gt "${live[$pane]}" ] && live[$pane]=$sess_act
   done
   installed_ok || continue
   managed=" "
   for line in "${panes[@]}"; do
     read -r pane root win_act sess_act <<< "$line"
-    case $(tr '\0' ' ' < "/proc/$root/cmdline" 2>/dev/null) in
-      *claude-auto-launch*) ;;
-      *) continue ;;   # a shell or a claude started by hand: nobody would relaunch it
-    esac
+    [[ "$pane" =~ ^%[0-9]+$ ]] || continue
+    [[ "$root" =~ ^[0-9]+$ ]] || continue
+    [[ "$win_act" =~ ^[0-9]+$ ]] || win_act=0
+    [[ "$sess_act" =~ ^[0-9]+$ ]] || sess_act=0
+    mapfile -d '' -t root_argv < "/proc/$root/cmdline" 2>/dev/null || continue
+    [ "${#root_argv[@]}" -eq 2 ] && [ "${root_argv[1]}" = "$LAUNCHER_PATH" ] || continue
     pid=$(pane_claude "$root") || continue
     managed="$managed$pid "
     case $signaled in *" $pid "*) continue ;; esac
@@ -275,8 +291,8 @@ while sleep "$POLL_SECS"; do
     quiet=$(( now - (win_act > sess_act ? win_act : sess_act) ))
     [ "$quiet" -ge "$IDLE_SECS" ] || continue
     state=$PANES/${pane#%}
-    last_prompt=$(cat "$state/last-prompt" 2>/dev/null); last_prompt=${last_prompt:-0}
-    last_stop=$(cat "$state/last-stop" 2>/dev/null); last_stop=${last_stop:-0}
+    last_prompt=$(read_epoch "$state/last-prompt")
+    last_stop=$(read_epoch "$state/last-stop")
     alive=${live[$pane]}; [ "$last_prompt" -gt "$alive" ] && alive=$last_prompt
     if [ "$last_prompt" -gt "$last_stop" ] && [ $((now - alive)) -lt "$STALE_TURN_SECS" ]; then
       continue   # a turn is in flight

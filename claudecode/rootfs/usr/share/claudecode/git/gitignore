@@ -16,6 +16,9 @@
 
 # --- Credentials: never commit -------------------------------------------------------
 secrets.yaml
+secrets.yml
+secret.yaml
+secret.yml
 .cloud/
 *.pem
 *.key
@@ -26,8 +29,11 @@ secrets.yaml
 *.kdbx
 id_rsa*
 id_ed25519*
+id_ecdsa*
+id_dsa*
 .ssh/
 .env
+.env.*
 *.env
 # Token caches and key files that integrations and add-ons drop into the config directory.
 *.token
@@ -48,9 +54,12 @@ coordinator_backup.json
 # device YAML with an inline "encryption: key:", an add-on's own config file — and check
 # what a newly installed add-on or integration wrote before the next commit.
 
-# The Claude Code add-on's generated jobs package carries the endpoint bearer token. The
-# add-on also puts it in .git/info/exclude on every start; this line covers clones.
-/claudecode_jobs.yaml
+# The Claude Code add-on's generated jobs package carries the endpoint bearer token
+# (unanchored so copies in packages/ are ignored too). The add-on also puts it in
+# .git/info/exclude on every start; this line covers clones.
+claudecode_jobs.yaml
+# Temporary OAuth login URL written by `claude-login-url`.
+/claude-login-url.txt
 
 # --- Claude Code add-on (~/.claude = .claudecode/) ----------------------------------
 # OAuth credentials, session transcripts, memory, gh login, job state and logs (job

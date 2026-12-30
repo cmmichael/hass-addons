@@ -30,7 +30,7 @@ fi
 url=""
 for pane in $(tmux list-panes -s -t "$SESSION" -F '#{pane_id}' 2>/dev/null); do
     match=$(tmux capture-pane -p -J -t "$pane" -S -500 2>/dev/null \
-        | grep -oE "https://(claude\.(com|ai)|console\.anthropic\.com|platform\.claude\.com)[^[:space:]\"'\`)<>]*" \
+        | grep -oE "https://(claude\.(com|ai)|console\.anthropic\.com|platform\.claude\.com)/[^[:space:]\"'\`)<>]*" \
         | tail -1)
     [ -n "$match" ] && url="$match"
 done
@@ -41,8 +41,12 @@ if [ -z "$url" ]; then
     exit 1
 fi
 
-printf '%s\n' "$url" > "$OUT"
-chmod 600 "$OUT"
+out_dir=$(dirname "$OUT")
+tmp=$(umask 077 && mktemp "$out_dir/.claude-login-url.XXXXXX") || exit 1
+if ! printf '%s\n' "$url" > "$tmp" || ! mv -f "$tmp" "$OUT"; then
+    rm -f "$tmp"
+    exit 1
+fi
 
 echo "Login URL saved to: $OUT"
 echo "Open it with the Home Assistant File Editor (or over Samba), copy the"

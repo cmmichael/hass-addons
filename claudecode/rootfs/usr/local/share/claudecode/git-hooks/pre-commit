@@ -8,7 +8,7 @@
 # lets it execute files under /usr/{bin,lib,local}/ — a hook inside /homeassistant fails
 # every commit with "cannot exec ... Permission denied". Every commit made in this add-on
 # (Claude's or yours at the terminal) runs it. The HA Core container has no such path, so
-# git there skips it: git_backup.sh commits rely on the .gitignore alone.
+# git there skips it: git_backup.sh relies on .gitignore plus its own staged-path guard.
 #
 # It checks what is being committed — the staged content, not the working-tree copy:
 #
@@ -39,20 +39,33 @@ g() { git -c core.quotePath=false "$@"; }
 # this is the backstop for a blacklist one, a `git add -f`, or a file tracked before the
 # .gitignore existed (ignoring a tracked file does nothing — `git rm --cached` it).
 secret_hits=$(g ls-files | grep -E \
-  -e '(^|/)secrets\.yaml$' \
+  -e '(^|/)secrets?\.ya?ml$' \
   -e '^\.cloud/' \
-  -e '^\.storage/(auth|auth_provider\..*|auth_module\..*|core\.config_entries|application_credentials|cloud|mobile_app|onboarding)$' \
-  -e '^claudecode_jobs\.yaml$' \
-  -e '^\.claudecode/(\.credentials\.json.*|\.claude\.json.*|gh/.*|projects/.*|sessions/.*|session-env/.*|history\.jsonl|jobs/(state|logs)/.*|jobs/_notify\.yaml)$' \
+  -e '^\.storage/(auth|auth_provider\..*|auth_module\..*|core\.config_entries|application_credentials|cloud|mobile_app|onboarding|backup|homekit.*)$' \
+  -e '(^|/)claudecode_jobs\.yaml$' \
+  -e '^claude-login-url\.txt$' \
+  -e '^\.claudecode/(\.credentials\.json.*|\.claude\.json.*|settings\.json\.corrupt\..*|config/.*|task-logs/.*|gh/.*|projects/.*|sessions/.*|session-env/.*|history\.jsonl|jobs/(state|logs)/.*|jobs/_notify\.yaml)$' \
   -e '(^|/)zigbee\.db' \
   -e '(^|/)home-assistant_v2\.db' \
   -e '(^|/)coordinator_backup\.json$' \
   -e '(^|/)SERVICE_ACCOUNT\.json$' \
-  -e '\.(pem|key|p12|pfx|jks|ppk|kdbx|token)$' )
-# Key material under any name (a Google service-account JSON, an SSH key pasted into YAML).
-key_hits=$(g grep --cached -l -I -E -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' -- . \
+  -e '(^|/)[^/]*service[_-]account[^/]*\.json$' \
+  -e '(^|/)\.env($|\.)' \
+  -e '\.env$' \
+  -e '(^|/)\.ssh/' \
+  -e '(^|/)id_(rsa|ed25519|ecdsa|dsa)' \
+  -e '\.(pem|key|p12|pfx|jks|ppk|kdbx|token|session)$' \
+  | grep -Ev '(^|/)id_(rsa|ed25519|ecdsa|dsa)[^/]*\.pub$' )
+# Zigbee2MQTT configuration.yaml holds the network key unless moved to zigbee2mqtt/secret.yaml
+# and explicitly opted in via "!/zigbee2mqtt/configuration.yaml" in .gitignore (see gitignore).
+z2m_hits=$(g ls-files | grep -E '(^|/)zigbee2mqtt/configuration\.yaml$' | while IFS= read -r p; do
+  rule=$(git check-ignore -v --no-index -- "$p" 2>/dev/null | cut -f1)
+  printf '%s\n' "$rule" | grep -Eq ':[0-9]+:!' || printf '%s\n' "$p"
+done)
+# Key material under any name (a Google service-account JSON, an SSH key or PGP key pasted into YAML).
+key_hits=$(g grep --cached -l -I -E -e '-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----' -- . \
   ':(exclude)custom_components' ':(exclude)www/community' 2>/dev/null)
-secret_hits=$(printf '%s\n%s\n' "$secret_hits" "$key_hits" | sort -u | sed '/^$/d')
+secret_hits=$(printf '%s\n%s\n%s\n' "$secret_hits" "$z2m_hits" "$key_hits" | sort -u | sed '/^$/d')
 if [ -n "$secret_hits" ]; then
   echo "pre-commit: these files hold credentials and must never be committed:"
   printf '%s\n' "$secret_hits" | sed 's/^/  /'
@@ -77,7 +90,7 @@ g diff --cached --name-only -z --diff-filter=ACMR -- \
 # Restoring a repo where lovelace_dashboards is tracked but a dashboard's own config is
 # ignored brings that dashboard back as an empty shell.
 if have python3; then
-  python3 - "$tmp" <<'PY' || fail=1
+  python3 -P - "$tmp" <<'PY' || fail=1
 import json, os, re, subprocess, sys
 
 tmp = sys.argv[1]
