@@ -158,6 +158,30 @@ class TestPreCommit(KitRepo):
         self.assertIn("  gpg.asc", r.stdout)
         self.assertNotIn("custom_components", r.stdout)
 
+    def test_ssh_pub_allowed_and_z2m_negation_respected(self):
+        # SSH public keys are allowed, private keys refused; private key misnamed .pub still caught
+        write(self.repo, "keys/id_ed25519.pub", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 test@host\n")
+        git(self.repo, "add", "-f", "keys/id_ed25519.pub")
+        r = self.precommit(stage=False)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        write(self.repo, "keys/id_ed25519", "not-a-header\n")
+        git(self.repo, "add", "-f", "keys/id_ed25519")
+        r = self.precommit(stage=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("keys/id_ed25519", r.stdout)
+        git(self.repo, "rm", "-q", "--cached", "keys/id_ed25519")
+        # zigbee2mqtt/configuration.yaml: refused when force-added without explicit negation,
+        # allowed once opted in via "!/zigbee2mqtt/configuration.yaml" in .gitignore.
+        write(self.repo, "zigbee2mqtt/configuration.yaml", "homeassistant: true\n")
+        git(self.repo, "add", "-f", "zigbee2mqtt/configuration.yaml")
+        r = self.precommit(stage=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("zigbee2mqtt/configuration.yaml", r.stdout)
+        with open(self.repo / ".gitignore", "a") as f:
+            f.write("\n!/zigbee2mqtt/configuration.yaml\n")
+        r = self.precommit(stage=False)
+        self.assertEqual(r.returncode, 0, r.stdout)
+
     def test_staged_content_is_checked_not_the_working_tree(self):
         write(self.repo, "automations.yaml", "- id: a\n  alias: [unclosed\n")
         git(self.repo, "add", "-A")
@@ -293,6 +317,41 @@ class TestGitBackup(KitRepo):
         r = self.backup()
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("git add failed", r.stdout)
+
+    def test_unstages_new_secret_while_still_backing_up_clean_changes(self):
+        (self.repo / ".gitignore").write_text("")             # custom blacklist without secrets
+        write(self.repo, "secrets.yaml", "api_key: s3cret\n")
+        write(self.repo, "automations.yaml", "[]\n")
+        r = self.backup()
+        self.assertEqual(r.returncode, 1)                     # visibly flags skipped secret
+        self.assertIn("skipped and unstaged", r.stdout)
+        self.assertIn("secrets.yaml", r.stdout)
+        # Working tree untouched, index clean, clean file committed & pushed, secret NOT in remote
+        self.assertTrue((self.repo / "secrets.yaml").exists())
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only").stdout.strip(), "")
+        remote_files = git(self.remote, "ls-tree", "-r", "--name-only", "main").stdout.splitlines()
+        self.assertIn("automations.yaml", remote_files)
+        self.assertNotIn("secrets.yaml", remote_files)
+
+    def test_unchanged_already_tracked_secret_does_not_stall_backups(self):
+        write(self.repo, ".storage/backup", "{}\n")
+        git(self.repo, "add", "-f", ".storage/backup")
+        git(self.repo, "commit", "-q", "-m", "preexisting")
+        write(self.repo, "automations.yaml", "[]\n")
+        r = self.backup()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        remote_files = git(self.remote, "ls-tree", "-r", "--name-only", "main").stdout.splitlines()
+        self.assertIn("automations.yaml", remote_files)
+
+    def test_push_error_redacts_embedded_credentials(self):
+        # Simulate transport output echoing a remote URL with embedded credentials (e.g. older git/proxy).
+        hook = self.remote / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\necho 'error pushing to https://user:ghp_SUPERSECRET@example.invalid/repo.git' >&2\nexit 1\n")
+        os.chmod(hook, 0o755)
+        r = self.backup()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("ghp_SUPERSECRET", r.stdout + r.stderr)
+        self.assertIn("https://[REDACTED]@example.invalid/repo.git", r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

@@ -68,7 +68,7 @@ HZ=$(getconf CLK_TCK 2>/dev/null || echo 100)
 read_epoch() {  # $1 = file -> non-negative integer or 0
   local v
   v=$(cat "$1" 2>/dev/null)
-  [[ "$v" =~ ^[0-9]+$ ]] && printf '%s\n' "$v" || printf '0\n'
+  [[ "$v" =~ ^(0|[1-9][0-9]*)$ ]] && printf '%s\n' "$v" || printf '0\n'
 }
 is_claude_exe() {  # $1 = readlink(/proc/<pid>/exe)
   case "$1" in "${CLAUDE_EXE_PREFIX}"*) return 0 ;; *) return 1 ;; esac

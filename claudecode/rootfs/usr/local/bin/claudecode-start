@@ -235,7 +235,6 @@ stop_ttyd() {
       sleep 0.5
     done
     kill -KILL "$proxy_pid" 2>/dev/null
-    pkill -TERM -P "$proxy_pid" 2>/dev/null || true
     wait "$proxy_pid" 2>/dev/null
   fi
 }

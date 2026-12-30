@@ -284,14 +284,18 @@ read-only runs that report back as entities, see
         - Bash
 ```
 
-- One of `prompt` (inline text) or `prompt_file` (a path visible inside the
-  add-on, e.g. `/share/task.md`) is required; everything else is optional.
+- One of `prompt` (inline text) or `prompt_file` is required; everything else
+  is optional. `prompt_file` must resolve (via `realpath`) to an existing
+  regular file under `/share`, `/config`, or `/homeassistant`, excluding
+  `.storage/`, `.claudecode/`, `.ssh/`, `.cloud/`, and secret/key/env files;
+  paths elsewhere (such as `/media` or `/data`), escaping symlinks, and missing
+  files are refused with `error: "prompt_file not allowed"`.
 - `model` and `allowed_tools` fall back to the `default_task_model` /
   `default_task_allowed_tools` add-on options. Headless runs cannot answer
   permission prompts, so the allow-list defines what the agent may do.
 - `run_id` names the transcript, so it is kept to letters, digits, `_`, `.`
-  and `-` (anything else becomes `_`, and an id starting with a dot gets `task`
-  in front).
+  and `-` (anything else becomes `_`, an id starting with a dot gets `task`
+  in front, and the result is capped at 120 characters).
 - Runs are serialized (one at a time) and killed after
   `task_max_runtime_minutes`.
 - The add-on fires Home Assistant events your automations can react to:

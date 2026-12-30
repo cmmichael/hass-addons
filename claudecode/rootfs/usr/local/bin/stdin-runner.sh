@@ -17,6 +17,7 @@
 # claudecode_run_started / claudecode_run_finished (the latter carries
 # aborted: true when the run was killed by an abort message).
 
+ORIG_UMASK=$(umask)
 umask 077
 
 # Paths and the Supervisor address can be overridden for tests; the defaults are the add-on's.
@@ -171,6 +172,7 @@ while IFS= read -r line; do
         setsid bash -c '
             run_dir="$1"
             max_secs="$2"
+            orig_umask="$3"
             echo $$ > "$run_dir/pgid"
             ARGS=()
             MODEL=$(cat "$run_dir/model")
@@ -178,15 +180,16 @@ while IFS= read -r line; do
             while IFS= read -r tool; do
                 ARGS+=(--allowedTools "$tool")
             done < <(jq -r ".[]" "$run_dir/tools")
+            umask "$orig_umask"
             exec timeout -k 30 "$max_secs" claude --permission-mode dontAsk -p "${ARGS[@]}" < "$run_dir/prompt"
-        ' _ "$RUN_DIR" "$MAX_SECS" > "$LOG_FILE" 2>&1
+        ' _ "$RUN_DIR" "$MAX_SECS" "$ORIG_UMASK" > "$LOG_FILE" 2>&1
         CODE=$?
         DURATION=$(( $(date +%s) - START ))
         ABORTED=false
         [ -f "$RUN_DIR/aborted" ] && ABORTED=true && rm -f "$RUN_DIR/aborted"
         SUCCESS=false
         [ "$CODE" -eq 0 ] && [ "$ABORTED" = "false" ] && SUCCESS=true
-        TAIL=$(redact_tail "$(tail -c 400 "$LOG_FILE" 2>/dev/null)")
+        TAIL=$(redact_tail "$(tail -c 2048 "$LOG_FILE" 2>/dev/null)" | tail -c 400)
         echo "[INFO] task runner: '$RUN_ID' finished (exit $CODE, aborted=$ABORTED, ${DURATION}s)"
         fire_event claudecode_run_finished \
             "$(jq -n --arg id "$RUN_ID" --arg log "$LOG_FILE" \

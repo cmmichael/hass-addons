@@ -20,9 +20,11 @@ cd "${HA_CONFIG_DIR:-/config}" || exit 1
 
 out=$(git add -A 2>&1) || { echo "git_backup: git add failed: $out"; exit 1; }
 
-# Lightweight secret-path guard (the add-on's pre-commit hook does not exist
-# inside the HA Core container, so check high-risk paths before committing).
-secret_hits=$(git -c core.quotePath=false ls-files | grep -E \
+# Lightweight staged-path guard (the add-on's pre-commit hook does not exist
+# inside the HA Core container): inspect only newly added/copied/modified/renamed
+# staged paths so unchanged tracked files do not stall backups, unstage any match
+# cleanly, and still commit/push the remaining clean changes.
+secret_hits=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR | grep -E \
   -e '(^|/)secrets?\.ya?ml$' \
   -e '(^|/)claudecode_jobs\.yaml$' \
   -e '^claude-login-url\.txt$' \
@@ -30,9 +32,11 @@ secret_hits=$(git -c core.quotePath=false ls-files | grep -E \
   -e '^\.claudecode/(\.credentials\.json.*|\.claude\.json.*|gh/.*|jobs/_notify\.yaml)$' \
   -e '\.(pem|key|p12|pfx|kdbx|token)$' || true)
 if [ -n "$secret_hits" ]; then
-  echo "git_backup: refusing to commit credential files:"
+  printf '%s\n' "$secret_hits" | while IFS= read -r p; do
+    [ -n "$p" ] && git reset -q -- ":(literal)$p"
+  done
+  echo "git_backup: skipped and unstaged credential files (not committed):"
   printf '%s\n' "$secret_hits" | sed 's/^/  /'
-  exit 1
 fi
 
 if ! git diff --cached --quiet; then
@@ -48,4 +52,6 @@ push_rc=$?
 if [ -n "$push_out" ]; then
   printf '%s\n' "$push_out" | sed -E 's#(https?://)[^/@[:space:]]+@#\1[REDACTED]@#g'
 fi
-exit "$push_rc"
+[ "$push_rc" -ne 0 ] && exit "$push_rc"
+[ -n "$secret_hits" ] && exit 1
+exit 0

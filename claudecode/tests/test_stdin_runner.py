@@ -26,6 +26,7 @@ case "$prompt" in
   *SLEEP*) sleep 60 ;;
   *FAIL*)  echo "boom" >&2; exit 3 ;;
   *LEAK*)  echo "token=${SUPERVISOR_TOKEN}" ;;
+  *TOUCH*) touch "$FAKE_TOUCH_PATH"; echo "touched" ;;
   *)       echo "hello from fake claude" ;;
 esac
 """
@@ -208,6 +209,19 @@ class TestStdinRunner(unittest.TestCase):
         self.assertIn("<stdin:--dangerously-skip-permissions LEAK>", self.claude_calls()[0])
         self.assertNotIn(TOKEN, fin["output_tail"])
         self.assertIn("[REDACTED]", fin["output_tail"])
+
+    def test_log_is_0600_while_claude_inherits_caller_umask(self):
+        touched = os.path.join(self.tmp, "claude-created.txt")
+        self.env["FAKE_TOUCH_PATH"] = touched
+        old = os.umask(0o022)
+        try:
+            self.start()
+            self.send({"prompt": "TOUCH", "run_id": "um"})
+            fin = self.events.wait("claudecode_run_finished")[0]
+        finally:
+            os.umask(old)
+        self.assertEqual(os.stat(fin["log_path"]).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(touched).st_mode & 0o777, 0o644)
 
     def test_run_id_is_reduced_to_one_path_component(self):
         # The id names the transcript: a traversal or a slash must not leave LOG_DIR.
